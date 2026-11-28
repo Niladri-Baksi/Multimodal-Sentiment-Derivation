@@ -11,7 +11,18 @@ This module provides:
 from typing import Dict, Optional, Union
 import torch
 import torch.nn as nn
-from transformers import DistilBertModel, DistilBertTokenizer
+try:
+    from transformers import DistilBertModel, DistilBertTokenizer
+except (ImportError, ModuleNotFoundError):
+    class DistilBertModel:  # type: ignore[no-redef]
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            raise ImportError("transformers is required. Install via `pip install transformers`.")
+
+    class DistilBertTokenizer:  # type: ignore[no-redef]
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            raise ImportError("transformers is required. Install via `pip install transformers`.")
 
 
 class TextPreprocessor:
@@ -27,6 +38,10 @@ class TextPreprocessor:
             raise ValueError("max_length must be a positive integer.")
         self.model_name = model_name
         self.max_length = max_length
+        if DistilBertTokenizer is None:
+            raise ImportError(
+                "transformers is required to use TextPreprocessor. Install it via `pip install transformers`."
+            )
         self.tokenizer = DistilBertTokenizer.from_pretrained(model_name)
 
     def process_text(self, text: str) -> Dict[str, torch.Tensor]:
@@ -75,6 +90,10 @@ class TextEncoder(nn.Module):
         self.feature_dim = feature_dim
 
         # Pretrained DistilBERT backbone
+        if DistilBertModel is None:
+            raise ImportError(
+                "transformers is required to use TextEncoder. Install it via `pip install transformers`."
+            )
         self.backbone = DistilBertModel.from_pretrained(model_name)
 
         if freeze_backbone:

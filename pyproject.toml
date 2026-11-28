@@ -38,3 +38,6 @@ research = [
 where = ["src"]
 include = ["sentiment_derivation*"]
 namespaces = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
