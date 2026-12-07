@@ -1,0 +1,53 @@
+# Training & Evaluation Configuration for Multimodal Sentiment Derivation
+# Phase 10 (Training & Optimization) & Phase 11 (Evaluation & Experimentation)
+
+seed: 42
+device: "auto" # "auto", "cpu", or "cuda"
+
+paths:
+  manifest_path: "data/processed/processed_manifest.json"
+  summary_path: "data/processed/preprocessing_summary.json"
+  feature_cache_dir: "data/processed/feature_cache"
+  checkpoint_dir: "checkpoints"
+  best_checkpoint_name: "best_baseline_model.pt"
+  results_dir: "experiments/results"
+
+data:
+  num_frames: 16
+  image_size: [224, 224]
+  sample_rate: 16000
+  duration_sec: 4.0
+  n_mels: 64
+  n_fft: 400
+  hop_length: 160
+  batch_size: 32
+  eval_batch_size: 64
+  num_workers: 0
+
+optimization:
+  num_epochs: 25
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  grad_clip_norm: 1.0
+  early_stopping_patience: 7
+  min_lr: 0.00001
+  scheduler: "cosine" # "cosine" or "none"
+
+loss_weights:
+  emotion_bce: 1.0
+  valence_mse: 0.5
+  sentiment_ce: 1.5
+  sentiment_score_mse: 0.5
+  use_pos_weight: true
+  max_pos_weight: 10.0
+
+sentiment_mapping:
+  neutral_margin: 0.25
+  min_valence: 1.0
+  max_valence: 7.0
+
+calibration:
+  calibrate_on_val: true
+  n_bins: 10
+  max_iter: 100
+  lr: 0.05

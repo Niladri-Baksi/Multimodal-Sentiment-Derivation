@@ -30,6 +30,8 @@ others/
 scratch/
 
 # Large Model Checkpoints (keep GitHub lightweight)
+checkpoints/*.pt
+checkpoints/*.pkl
 checkpoints/*.pth
 checkpoints/*.bin
 models/
@@ -37,6 +39,7 @@ models/
 
 # Raw Dataset & Large Media (Must NOT be pushed to GitHub)
 data/raw/
+data/processed/feature_cache/
 *.mp4
 *.avi
 *.wav

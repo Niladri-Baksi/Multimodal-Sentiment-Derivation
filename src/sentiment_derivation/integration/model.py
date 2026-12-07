@@ -457,8 +457,6 @@ class MultimodalSentimentModel(nn.Module):
 
         if v_feat is None:
             raise ValueError("Either video or video_features must be provided.")
-        if a_feat is None:
-            raise ValueError("Either audio or audio_features must be provided.")
 
         # 2. Modality Alignment (Stage 3) -> AlignedModalities [B, 16, 128]
         aligned = self.aligner(video_features=v_feat, audio_features=a_feat, text_features=t_feat)
@@ -537,6 +535,7 @@ class MultimodalSentimentModel(nn.Module):
             metadata={
                 "batch_size": v_feat.shape[0],
                 "sequence_steps": 16,
+                "audio_available": a_feat is not None,
                 "text_available": t_feat is not None,
             },
         )

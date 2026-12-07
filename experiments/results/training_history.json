@@ -1,0 +1,222 @@
+[
+  {
+    "epoch": 1,
+    "train_loss": 2.90518,
+    "val_loss": 2.78858,
+    "val_emotion_macro_f1": 0.1172,
+    "val_valence_mae": 1.0151,
+    "val_sentiment_accuracy": 0.3399,
+    "val_sentiment_macro_f1": 0.1691,
+    "composite_score": 0.2441,
+    "seconds": 22.45
+  },
+  {
+    "epoch": 2,
+    "train_loss": 2.81188,
+    "val_loss": 2.75718,
+    "val_emotion_macro_f1": 0.3129,
+    "val_valence_mae": 1.0056,
+    "val_sentiment_accuracy": 0.5545,
+    "val_sentiment_macro_f1": 0.2378,
+    "composite_score": 0.4112,
+    "seconds": 16.91
+  },
+  {
+    "epoch": 3,
+    "train_loss": 2.81138,
+    "val_loss": 2.73383,
+    "val_emotion_macro_f1": 0.2479,
+    "val_valence_mae": 1.0124,
+    "val_sentiment_accuracy": 0.5545,
+    "val_sentiment_macro_f1": 0.2378,
+    "composite_score": 0.3982,
+    "seconds": 16.09
+  },
+  {
+    "epoch": 4,
+    "train_loss": 2.77576,
+    "val_loss": 2.74252,
+    "val_emotion_macro_f1": 0.4023,
+    "val_valence_mae": 0.998,
+    "val_sentiment_accuracy": 0.3399,
+    "val_sentiment_macro_f1": 0.1691,
+    "composite_score": 0.3011,
+    "seconds": 14.11
+  },
+  {
+    "epoch": 5,
+    "train_loss": 2.75665,
+    "val_loss": 2.70716,
+    "val_emotion_macro_f1": 0.3657,
+    "val_valence_mae": 1.0095,
+    "val_sentiment_accuracy": 0.5479,
+    "val_sentiment_macro_f1": 0.3034,
+    "composite_score": 0.4381,
+    "seconds": 14.24
+  },
+  {
+    "epoch": 6,
+    "train_loss": 2.64471,
+    "val_loss": 2.72502,
+    "val_emotion_macro_f1": 0.3888,
+    "val_valence_mae": 1.0161,
+    "val_sentiment_accuracy": 0.5413,
+    "val_sentiment_macro_f1": 0.3125,
+    "composite_score": 0.4422,
+    "seconds": 14.49
+  },
+  {
+    "epoch": 7,
+    "train_loss": 2.59002,
+    "val_loss": 2.73136,
+    "val_emotion_macro_f1": 0.3965,
+    "val_valence_mae": 1.0234,
+    "val_sentiment_accuracy": 0.5545,
+    "val_sentiment_macro_f1": 0.2378,
+    "composite_score": 0.4279,
+    "seconds": 14.37
+  },
+  {
+    "epoch": 8,
+    "train_loss": 2.61261,
+    "val_loss": 2.78842,
+    "val_emotion_macro_f1": 0.3723,
+    "val_valence_mae": 1.0238,
+    "val_sentiment_accuracy": 0.5347,
+    "val_sentiment_macro_f1": 0.3458,
+    "composite_score": 0.4456,
+    "seconds": 14.29
+  },
+  {
+    "epoch": 9,
+    "train_loss": 2.45131,
+    "val_loss": 3.02386,
+    "val_emotion_macro_f1": 0.341,
+    "val_valence_mae": 1.1177,
+    "val_sentiment_accuracy": 0.4719,
+    "val_sentiment_macro_f1": 0.3259,
+    "composite_score": 0.4019,
+    "seconds": 14.45
+  },
+  {
+    "epoch": 10,
+    "train_loss": 2.45633,
+    "val_loss": 3.03693,
+    "val_emotion_macro_f1": 0.3826,
+    "val_valence_mae": 1.1727,
+    "val_sentiment_accuracy": 0.4554,
+    "val_sentiment_macro_f1": 0.3197,
+    "composite_score": 0.4001,
+    "seconds": 14.44
+  },
+  {
+    "epoch": 11,
+    "train_loss": 2.40552,
+    "val_loss": 2.8733,
+    "val_emotion_macro_f1": 0.3963,
+    "val_valence_mae": 1.0581,
+    "val_sentiment_accuracy": 0.5116,
+    "val_sentiment_macro_f1": 0.309,
+    "composite_score": 0.4278,
+    "seconds": 14.45
+  },
+  {
+    "epoch": 12,
+    "train_loss": 2.37537,
+    "val_loss": 3.0633,
+    "val_emotion_macro_f1": 0.3803,
+    "val_valence_mae": 1.1505,
+    "val_sentiment_accuracy": 0.4851,
+    "val_sentiment_macro_f1": 0.4085,
+    "composite_score": 0.4412,
+    "seconds": 14.43
+  },
+  {
+    "epoch": 13,
+    "train_loss": 2.28624,
+    "val_loss": 3.12292,
+    "val_emotion_macro_f1": 0.3798,
+    "val_valence_mae": 1.1445,
+    "val_sentiment_accuracy": 0.505,
+    "val_sentiment_macro_f1": 0.4068,
+    "composite_score": 0.4505,
+    "seconds": 14.42
+  },
+  {
+    "epoch": 14,
+    "train_loss": 2.25586,
+    "val_loss": 3.03953,
+    "val_emotion_macro_f1": 0.3758,
+    "val_valence_mae": 1.0899,
+    "val_sentiment_accuracy": 0.495,
+    "val_sentiment_macro_f1": 0.3099,
+    "composite_score": 0.4156,
+    "seconds": 14.47
+  },
+  {
+    "epoch": 15,
+    "train_loss": 2.23453,
+    "val_loss": 3.11022,
+    "val_emotion_macro_f1": 0.3593,
+    "val_valence_mae": 1.1124,
+    "val_sentiment_accuracy": 0.5017,
+    "val_sentiment_macro_f1": 0.3867,
+    "composite_score": 0.4387,
+    "seconds": 14.39
+  },
+  {
+    "epoch": 16,
+    "train_loss": 2.1501,
+    "val_loss": 3.10522,
+    "val_emotion_macro_f1": 0.3638,
+    "val_valence_mae": 1.1071,
+    "val_sentiment_accuracy": 0.4917,
+    "val_sentiment_macro_f1": 0.3404,
+    "composite_score": 0.4207,
+    "seconds": 14.63
+  },
+  {
+    "epoch": 17,
+    "train_loss": 2.1441,
+    "val_loss": 3.02819,
+    "val_emotion_macro_f1": 0.3809,
+    "val_valence_mae": 1.0924,
+    "val_sentiment_accuracy": 0.505,
+    "val_sentiment_macro_f1": 0.3524,
+    "composite_score": 0.4344,
+    "seconds": 14.33
+  },
+  {
+    "epoch": 18,
+    "train_loss": 2.08829,
+    "val_loss": 3.21069,
+    "val_emotion_macro_f1": 0.3643,
+    "val_valence_mae": 1.1516,
+    "val_sentiment_accuracy": 0.4587,
+    "val_sentiment_macro_f1": 0.3565,
+    "composite_score": 0.4092,
+    "seconds": 14.41
+  },
+  {
+    "epoch": 19,
+    "train_loss": 2.06691,
+    "val_loss": 3.15593,
+    "val_emotion_macro_f1": 0.3688,
+    "val_valence_mae": 1.136,
+    "val_sentiment_accuracy": 0.4983,
+    "val_sentiment_macro_f1": 0.4043,
+    "composite_score": 0.4442,
+    "seconds": 14.43
+  },
+  {
+    "epoch": 20,
+    "train_loss": 1.98508,
+    "val_loss": 3.2892,
+    "val_emotion_macro_f1": 0.3702,
+    "val_valence_mae": 1.1673,
+    "val_sentiment_accuracy": 0.4389,
+    "val_sentiment_macro_f1": 0.3289,
+    "composite_score": 0.3922,
+    "seconds": 14.31
+  }
+]
