@@ -1,6 +1,6 @@
 """Standalone evaluation script for Phase 11 Evaluation & Experimentation.
 
-Loads a saved checkpoint (default: ``checkpoints/best_baseline_model.pt``), runs
+Loads a saved checkpoint (default: ``checkpoints/best_adaptive_model_new.pt``), runs
 stage-by-stage evaluation across validation and test splits, performs Uncertainty
 Gate ablation (enabled=True vs enabled=False), and writes JSON metrics reports.
 """
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default=str(PROJECT_ROOT / "checkpoints" / "best_baseline_model.pt"),
+        default=str(PROJECT_ROOT / "checkpoints" / "best_adaptive_model_new.pt"),
     )
     parser.add_argument(
         "--split",
@@ -102,14 +102,29 @@ def main() -> None:
 
     calibrator = None
     if "calibrator_state_dict" in checkpoint:
-        calibrator = MultiLabelTemperatureCalibrator(num_emotions=len(DEFAULT_EMOTION_NAMES)).to(device)
+        calibrator = MultiLabelTemperatureCalibrator(
+            num_emotions=len(DEFAULT_EMOTION_NAMES),
+            emotion_names=DEFAULT_EMOTION_NAMES,
+        ).to(device)
         calibrator.load_state_dict(checkpoint["calibrator_state_dict"])
+
+    branch_calibrators = None
+    if "branch_calibrators_state_dict" in checkpoint:
+        branch_calibrators = {}
+        for branch_name, state in checkpoint["branch_calibrators_state_dict"].items():
+            b_cal = MultiLabelTemperatureCalibrator(
+                num_emotions=len(DEFAULT_EMOTION_NAMES),
+                emotion_names=DEFAULT_EMOTION_NAMES,
+            ).to(device)
+            b_cal.load_state_dict(state)
+            branch_calibrators[branch_name] = b_cal
 
     report = evaluate_model(
         model=model,
         dataloader=loader,
         device=device,
         calibrator=calibrator,
+        branch_calibrators=branch_calibrators,
         run_gate_ablation=True,
         neutral_margin=float(sent_cfg.get("neutral_margin", 0.25)),
         n_bins=int(cal_cfg.get("n_bins", 10)),

@@ -34,12 +34,15 @@ def test_compute_emotion_pos_weights():
             [0.0, 0.0, 0.0],
         ]
     )
-    weights = compute_emotion_pos_weights(labels, max_pos_weight=5.0)
-    assert weights.shape == (3,)
-    assert torch.all(weights >= 1.0)
-    assert torch.all(weights <= 5.0)
-    # Col 1 has 1 pos, 3 neg -> weight = 3.0
-    assert torch.isclose(weights[1], torch.tensor(3.0))
+    weights_linear = compute_emotion_pos_weights(labels, max_pos_weight=5.0, smoothing="linear")
+    assert weights_linear.shape == (3,)
+    assert torch.all(weights_linear >= 1.0)
+    assert torch.all(weights_linear <= 5.0)
+    # Col 1 has 1 pos, 3 neg -> linear weight = 3.0
+    assert torch.isclose(weights_linear[1], torch.tensor(3.0))
+
+    weights_sqrt = compute_emotion_pos_weights(labels, max_pos_weight=5.0, smoothing="sqrt")
+    assert torch.isclose(weights_sqrt[1], torch.sqrt(torch.tensor(3.0)))
 
 
 def test_multitask_loss_backward_and_components():
@@ -66,6 +69,9 @@ def test_multitask_loss_backward_and_components():
         "valence_loss",
         "sentiment_ce_loss",
         "sentiment_score_loss",
+        "visual_aux_loss",
+        "audio_aux_loss",
+        "text_aux_loss",
     }
 
 

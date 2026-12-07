@@ -67,6 +67,7 @@ class MultimodalFusion(nn.Module):
         aligned: AlignedModalities,
         *,
         return_attention_weights: bool = False,
+        allow_missing_video: bool = False,
     ) -> Union[Dict[str, torch.Tensor], Dict[str, Union[torch.Tensor, tuple[str, ...]]]]:
         """Fuse the aligned modalities and preserve their temporal dimension.
 
@@ -103,7 +104,7 @@ class MultimodalFusion(nn.Module):
             raise ValueError("Fusion batch dimension must be non-empty.")
         if not bool(modality_mask.any(dim=1).all()):
             raise ValueError("At least one modality must be available for every sample.")
-        if not bool(modality_mask[:, 0].all()):
+        if not allow_missing_video and not bool(modality_mask[:, 0].all()):
             raise ValueError("Video must be available for every sample.")
 
         features = [aligned.features[name] for name in MODALITY_ORDER]

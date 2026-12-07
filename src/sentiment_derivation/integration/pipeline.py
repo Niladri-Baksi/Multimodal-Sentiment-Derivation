@@ -89,26 +89,16 @@ class MultimodalSentimentPipeline:
         self,
         video: Optional[Union[torch.Tensor, np.ndarray]] = None,
         audio: Optional[Union[torch.Tensor, np.ndarray]] = None,
-        text: Optional[Union[torch.Tensor, np.ndarray]] = None,
+        text: Optional[Union[torch.Tensor, np.ndarray, Dict[str, torch.Tensor]]] = None,
         video_features: Optional[Union[torch.Tensor, np.ndarray]] = None,
         audio_features: Optional[Union[torch.Tensor, np.ndarray]] = None,
         text_features: Optional[Union[torch.Tensor, np.ndarray]] = None,
+        *,
+        is_static_image: bool = False,
+        force_route: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Execute single-sample inference and return human-readable sentiment result.
-
-        Args:
-            video: Raw visual tensor or frames.
-            audio: Raw acoustic tensor or spectrogram.
-            text: Raw textual token ids or features.
-            video_features: Pre-extracted visual embeddings [T_v, 512] or [1, T_v, 512].
-            audio_features: Pre-extracted audio embeddings [T_a, 128] or [1, T_a, 128].
-            text_features: Pre-extracted text embeddings [T_t, 128] or [1, T_t, 128].
-
-        Returns:
-            Dictionary with predicted sentiment label, confidence, continuous polarity score,
-            class probabilities, top detected emotions, and intermediate tensors.
-        """
-        # Ensure batch dimension for 2D inputs
+        """Execute modality-aware single-sample inference and return structured sentiment result."""
+        # Ensure batch dimension for unbatched inputs
         v_f = self._ensure_device_tensor(video_features)
         if v_f is not None and v_f.ndim == 2:
             v_f = v_f.unsqueeze(0)
@@ -122,16 +112,25 @@ class MultimodalSentimentPipeline:
             t_f = t_f.unsqueeze(0)
 
         v_raw = self._ensure_device_tensor(video)
-        if v_raw is not None and v_raw.ndim == 4:
+        if v_raw is not None and v_raw.ndim == 3:
+            # [C, H, W] single image -> [1, C, H, W]
+            v_raw = v_raw.unsqueeze(0)
+            is_static_image = True
+        elif v_raw is not None and v_raw.ndim == 4:
+            # Could be [B=1, C, H, W] static image if flagged, else [T, C, H, W] video sequence
             v_raw = v_raw.unsqueeze(0)
 
         a_raw = self._ensure_device_tensor(audio)
         if a_raw is not None and a_raw.ndim == 3:
             a_raw = a_raw.unsqueeze(0)
 
-        t_raw = self._ensure_device_tensor(text)
-        if t_raw is not None and t_raw.ndim == 1:
-            t_raw = t_raw.unsqueeze(0)
+        t_raw = None
+        if isinstance(text, dict):
+            t_raw = {k: self._ensure_device_tensor(v) for k, v in text.items()}
+        elif text is not None:
+            t_raw = self._ensure_device_tensor(text)
+            if t_raw is not None and t_raw.ndim == 1:
+                t_raw = t_raw.unsqueeze(0)
 
         output: MultimodalModelOutput = self.model(
             video=v_raw,
@@ -140,6 +139,8 @@ class MultimodalSentimentPipeline:
             video_features=v_f,
             audio_features=a_f,
             text_features=t_f,
+            is_static_image=is_static_image,
+            force_route=force_route,
         )
 
         # Extract scalar predictions for first sample
@@ -153,10 +154,13 @@ class MultimodalSentimentPipeline:
         sent_score = float(output.sentiment_score[0].item())
         probs = output.sentiment_probabilities[0].cpu().numpy().tolist()
 
-        # Mean emotion activations across sequence steps
-        mean_emo_probs = output.emotion_probabilities[0].mean(dim=0).cpu().numpy().tolist()
-        mean_emo_conf = output.emotion_confidence[0].mean(dim=0).cpu().numpy().tolist()
-        mean_emo_unc = output.emotion_uncertainty[0].mean(dim=0).cpu().numpy().tolist()
+        # Mean emotion activations across sequence steps (or T=1 for unimodal/static)
+        emo_p_0 = output.emotion_probabilities[0]
+        emo_c_0 = output.emotion_confidence[0]
+        emo_u_0 = output.emotion_uncertainty[0]
+        mean_emo_probs = (emo_p_0.mean(dim=0) if emo_p_0.ndim == 2 else emo_p_0).cpu().numpy().tolist()
+        mean_emo_conf = (emo_c_0.mean(dim=0) if emo_c_0.ndim == 2 else emo_c_0).cpu().numpy().tolist()
+        mean_emo_unc = (emo_u_0.mean(dim=0) if emo_u_0.ndim == 2 else emo_u_0).cpu().numpy().tolist()
 
         ranked_emotions = []
         for name, prob, conf, unc in zip(
@@ -175,7 +179,19 @@ class MultimodalSentimentPipeline:
         mean_val = float(output.valence[0].mean().item())
         mean_val_conf = float(output.valence_confidence[0].mean().item())
 
+        unimodal_summary: Dict[str, Any] = {}
+        if output.unimodal_outputs:
+            for mod_name, u_out in output.unimodal_outputs.items():
+                u_lbl = u_out.sentiment[0] if isinstance(u_out.sentiment, list) else u_out.sentiment
+                unimodal_summary[mod_name] = {
+                    "sentiment": u_lbl,
+                    "confidence": round(float(u_out.sentiment_confidence[0].item()), 4),
+                    "polarity": round(float(u_out.sentiment_score[0].item()), 4),
+                    "valence": round(float(u_out.valence[0].item()), 4),
+                }
+
         return {
+            "active_route": output.active_route,
             "sentiment": sent_label,
             "sentiment_class": sent_class,
             "sentiment_confidence": round(sent_conf, 4),
@@ -188,6 +204,7 @@ class MultimodalSentimentPipeline:
             "valence_confidence": round(mean_val_conf, 4),
             "top_emotions": ranked_emotions[:3],
             "all_emotions": ranked_emotions,
+            "unimodal_predictions": unimodal_summary,
             "raw_output": output,
         }
 

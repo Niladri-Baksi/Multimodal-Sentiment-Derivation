@@ -161,38 +161,90 @@ class ModalityAligner(nn.Module):
 
     def forward(
         self,
-        video_features: FeatureInput,
+        video_features: Optional[FeatureInput],
         audio_features: Optional[FeatureInput],
         text_features: Optional[FeatureInput] = None,
         *,
+        video_available: Optional[torch.Tensor] = None,
         audio_available: Optional[torch.Tensor] = None,
         text_available: Optional[torch.Tensor] = None,
+        allow_missing_video: bool = False,
     ) -> AlignedModalities:
         """Return projected, position-resampled features and availability mask.
 
-        ``audio_features`` and ``audio_available`` support an absent audio
-        stream and mixed-availability batches. When features are supplied and
-        no mask is given, audio is considered available for every row for
-        backward compatibility. Masked rows receive an explicit zero aligned
-        tensor and a false availability bit; those zeros are not valid audio
-        features. Video remains required. Text is optional.
+        ``audio_features`` / ``text_features`` (and optionally ``video_features``
+        when ``allow_missing_video=True``) support absent streams and
+        mixed-availability batches. Masked rows receive an explicit zero aligned
+        tensor and a false availability bit.
         """
-        raw = {"video": self._features_tensor(video_features, "video")}
-        batch_size = raw["video"].shape[0]
-        reference = raw["video"]
-        if reference.device != self.projections["video"].weight.device:
-            raise ValueError("Video features and aligner must be on the same device.")
-        if reference.dtype != self.projections["video"].weight.dtype:
-            raise ValueError("Video feature dtype must match the aligner parameter dtype.")
+        reference: Optional[torch.Tensor] = None
+        batch_size: Optional[int] = None
+
+        raw_video: Optional[torch.Tensor] = None
+        if video_features is not None:
+            raw_video = self._features_tensor(video_features, "video")
+            reference = raw_video
+            batch_size = raw_video.shape[0]
+            if reference.device != self.projections["video"].weight.device:
+                raise ValueError("Video features and aligner must be on the same device.")
+            if reference.dtype != self.projections["video"].weight.dtype:
+                raise ValueError("Video feature dtype must match the aligner parameter dtype.")
+        elif not allow_missing_video:
+            # Preserve legacy error behavior when video is required
+            self._features_tensor(video_features, "video")  # raises TypeError
+
+        raw_audio: Optional[torch.Tensor] = None
+        if audio_features is not None:
+            raw_audio = self._features_tensor(audio_features, "audio")
+            if reference is None:
+                reference = raw_audio
+                batch_size = raw_audio.shape[0]
+            elif raw_audio.shape[0] != batch_size:
+                raise ValueError(
+                    f"Video and audio batch sizes must match; got {batch_size} and "
+                    f"{raw_audio.shape[0]}."
+                )
+            elif raw_audio.device != reference.device or raw_audio.dtype != reference.dtype:
+                raise ValueError("Audio features must match video device and dtype.")
+
+        raw_text: Optional[torch.Tensor] = None
+        if text_features is not None:
+            raw_text = self._features_tensor(text_features, "text")
+            if reference is None:
+                reference = raw_text
+                batch_size = raw_text.shape[0]
+            elif raw_text.shape[0] != batch_size:
+                raise ValueError(
+                    f"Text batch size must be {batch_size}; received {raw_text.shape[0]}."
+                )
+            elif raw_text.device != reference.device or raw_text.dtype != reference.dtype:
+                raise ValueError("Text features must match reference device and dtype.")
+
+        if reference is None or batch_size is None:
+            raise ValueError("At least one modality tensor must be provided.")
+
+        video_mask = self._availability_mask(
+            video_available,
+            name="video_available",
+            batch_size=batch_size,
+            reference=reference,
+            default=raw_video is not None,
+        )
+        if raw_video is None and bool(video_mask.any()):
+            raise ValueError(
+                "video_available cannot mark video present when video_features is None."
+            )
+        if not allow_missing_video and not bool(video_mask.all()):
+            raise ValueError("Video must be available for every sample.")
 
         audio_mask = self._availability_mask(
             audio_available,
             name="audio_available",
             batch_size=batch_size,
             reference=reference,
-            default=audio_features is not None,
+            default=raw_audio is not None,
         )
-        if audio_features is None:
+        if raw_audio is None:
             if bool(audio_mask.any()):
                 raise ValueError(
                     "audio_available cannot mark audio present when audio_features is None."
@@ -201,55 +253,45 @@ class ModalityAligner(nn.Module):
                 (batch_size, self.target_steps, self.common_dim)
             )
         else:
-            audio = self._features_tensor(audio_features, "audio")
-            if audio.shape[0] != batch_size:
-                raise ValueError(
-                    f"Video and audio batch sizes must match; got {batch_size} and "
-                    f"{audio.shape[0]}."
-                )
-            if audio.device != reference.device or audio.dtype != reference.dtype:
-                raise ValueError("Audio features must match video device and dtype.")
-            aligned_audio = self._project_and_resample(audio, "audio")
+            aligned_audio = self._project_and_resample(raw_audio, "audio")
             aligned_audio = aligned_audio.masked_fill(~audio_mask[:, None, None], 0.0)
-
-        if text_features is not None:
-            text = self._features_tensor(text_features, "text")
-            if text.shape[0] != batch_size:
-                raise ValueError(
-                    f"Text batch size must be {batch_size}; received {text.shape[0]}."
-                )
-            if text.device != reference.device or text.dtype != reference.dtype:
-                raise ValueError("Text features must match video device and dtype.")
-            raw["text"] = text
 
         text_mask = self._availability_mask(
             text_available,
             name="text_available",
             batch_size=batch_size,
             reference=reference,
-            default=text_features is not None,
+            default=raw_text is not None,
         )
-        if text_features is None:
+        if raw_text is None:
             if bool(text_mask.any()):
                 raise ValueError(
                     "text_available cannot mark text present when text_features is None."
                 )
-
-        aligned: Dict[str, torch.Tensor] = {}
-        aligned["video"] = self._project_and_resample(raw["video"], "video")
-        aligned["audio"] = aligned_audio
-        if "text" in raw:
-            aligned_text = self._project_and_resample(raw["text"], "text")
-            aligned_text = aligned_text.masked_fill(~text_mask[:, None, None], 0.0)
-            aligned["text"] = aligned_text
-        else:
-            aligned["text"] = reference.new_zeros(
+            aligned_text = reference.new_zeros(
                 (batch_size, self.target_steps, self.common_dim)
             )
+        else:
+            aligned_text = self._project_and_resample(raw_text, "text")
+            aligned_text = aligned_text.masked_fill(~text_mask[:, None, None], 0.0)
+
+        if raw_video is None:
+            aligned_video = reference.new_zeros(
+                (batch_size, self.target_steps, self.common_dim)
+            )
+        else:
+            aligned_video = self._project_and_resample(raw_video, "video")
+            aligned_video = aligned_video.masked_fill(~video_mask[:, None, None], 0.0)
+
+        aligned: Dict[str, torch.Tensor] = {
+            "video": aligned_video,
+            "audio": aligned_audio,
+            "text": aligned_text,
+        }
 
         modality_mask = torch.stack(
             (
-                torch.ones(batch_size, dtype=torch.bool, device=reference.device),
+                video_mask,
                 audio_mask,
                 text_mask,
             ),
