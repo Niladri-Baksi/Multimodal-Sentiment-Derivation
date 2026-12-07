@@ -1,0 +1,387 @@
+{
+  "stage4_emotion": {
+    "macro_f1": 0.3915,
+    "micro_f1": 0.4983,
+    "macro_auroc": 0.6839,
+    "hamming_accuracy": 0.6907,
+    "subset_accuracy": 0.0654,
+    "per_emotion": {
+      "Curiosity": {
+        "f1": 0.5553,
+        "precision": 0.4186,
+        "recall": 0.8244,
+        "accuracy": 0.5286,
+        "auroc": 0.6611,
+        "support": 131
+      },
+      "Uncertainty": {
+        "f1": 0.4519,
+        "precision": 0.3935,
+        "recall": 0.5304,
+        "accuracy": 0.5967,
+        "auroc": 0.599,
+        "support": 115
+      },
+      "Excitement": {
+        "f1": 0.2463,
+        "precision": 0.2941,
+        "recall": 0.2119,
+        "accuracy": 0.5831,
+        "auroc": 0.4982,
+        "support": 118
+      },
+      "Happiness": {
+        "f1": 0.6609,
+        "precision": 0.6039,
+        "recall": 0.7299,
+        "accuracy": 0.5695,
+        "auroc": 0.529,
+        "support": 211
+      },
+      "Surprise": {
+        "f1": 0.488,
+        "precision": 0.3568,
+        "recall": 0.7714,
+        "accuracy": 0.5368,
+        "auroc": 0.6363,
+        "support": 105
+      },
+      "Disgust": {
+        "f1": 0.4359,
+        "precision": 0.5312,
+        "recall": 0.3696,
+        "accuracy": 0.8801,
+        "auroc": 0.8206,
+        "support": 46
+      },
+      "Fear": {
+        "f1": 0.2941,
+        "precision": 0.3571,
+        "recall": 0.25,
+        "accuracy": 0.9346,
+        "auroc": 0.8565,
+        "support": 20
+      },
+      "Frustration": {
+        "f1": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "accuracy": 0.8965,
+        "auroc": 0.8708,
+        "support": 38
+      }
+    }
+  },
+  "stage4_valence": {
+    "mae": 1.1241,
+    "rmse": 1.345,
+    "pearson_r": 0.1431
+  },
+  "stage6_uncertainty": {
+    "macro_ece": 0.1899,
+    "per_emotion_ece": {
+      "Curiosity": 0.1458,
+      "Uncertainty": 0.1637,
+      "Excitement": 0.1554,
+      "Happiness": 0.0645,
+      "Surprise": 0.1891,
+      "Disgust": 0.2495,
+      "Fear": 0.2351,
+      "Frustration": 0.3166
+    },
+    "mean_brier_score": 0.2048,
+    "per_emotion_brier": {
+      "Curiosity": 0.2393,
+      "Uncertainty": 0.2373,
+      "Excitement": 0.2425,
+      "Happiness": 0.2465,
+      "Surprise": 0.2323,
+      "Disgust": 0.1567,
+      "Fear": 0.0989,
+      "Frustration": 0.1852
+    },
+    "uncalibrated_macro_ece": 0.1899,
+    "uncalibrated_mean_brier": 0.2048,
+    "calibrator_source": "multimodal_fusion",
+    "calibrated_macro_ece": 0.185,
+    "calibrated_mean_brier": 0.2024,
+    "learned_temperatures": {
+      "Curiosity": 0.9993,
+      "Uncertainty": 0.9981,
+      "Excitement": 0.9914,
+      "Happiness": 1.0019,
+      "Surprise": 0.9907,
+      "Disgust": 0.914,
+      "Fear": 0.8846,
+      "Frustration": 0.9393
+    }
+  },
+  "stage9_sentiment": {
+    "accuracy": 0.5531,
+    "macro_f1": 0.3259,
+    "weighted_f1": 0.4995,
+    "per_class": {
+      "Negative": {
+        "precision": 0.3919,
+        "recall": 0.232,
+        "f1": 0.2915,
+        "support": 125
+      },
+      "Neutral": {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "support": 28
+      },
+      "Positive": {
+        "precision": 0.5939,
+        "recall": 0.8131,
+        "f1": 0.6864,
+        "support": 214
+      }
+    },
+    "confusion_matrix": [
+      [
+        29,
+        0,
+        96
+      ],
+      [
+        5,
+        0,
+        23
+      ],
+      [
+        40,
+        0,
+        174
+      ]
+    ],
+    "class_names": [
+      "Negative",
+      "Neutral",
+      "Positive"
+    ],
+    "polarity_mae": 0.3726,
+    "polarity_rmse": 0.4417,
+    "polarity_pearson_r": 0.1836,
+    "mean_confidence": 0.1101,
+    "mean_confidence_correct": 0.1095,
+    "mean_confidence_incorrect": 0.1108,
+    "top50_confidence_accuracy": 0.5326
+  },
+  "stage7_uncertainty_gate": {
+    "enabled": true,
+    "mean_gate_activation": 0.4843,
+    "ablation_ungated_sentiment": {
+      "accuracy": 0.5531,
+      "macro_f1": 0.3259,
+      "accuracy_delta_with_gate": 0.0,
+      "macro_f1_delta_with_gate": 0.0
+    }
+  },
+  "modality_specific_evaluation": {
+    "video_only": {
+      "emotion_macro_f1": 0.4109,
+      "emotion_macro_auroc": 0.6797,
+      "valence_mae": 1.1289,
+      "valence_pearson_r": 0.1485,
+      "calibration": {
+        "calibrator_source": "video_only",
+        "uncalibrated_macro_ece": 0.194,
+        "uncalibrated_mean_brier": 0.206,
+        "calibrated_macro_ece": 0.1893,
+        "calibrated_mean_brier": 0.2038
+      },
+      "sentiment": {
+        "accuracy": 0.5613,
+        "macro_f1": 0.334,
+        "weighted_f1": 0.5084,
+        "per_class": {
+          "Negative": {
+            "precision": 0.4247,
+            "recall": 0.248,
+            "f1": 0.3131,
+            "support": 125
+          },
+          "Neutral": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 28
+          },
+          "Positive": {
+            "precision": 0.5952,
+            "recall": 0.8178,
+            "f1": 0.689,
+            "support": 214
+          }
+        },
+        "confusion_matrix": [
+          [
+            31,
+            0,
+            94
+          ],
+          [
+            3,
+            0,
+            25
+          ],
+          [
+            39,
+            0,
+            175
+          ]
+        ],
+        "class_names": [
+          "Negative",
+          "Neutral",
+          "Positive"
+        ],
+        "polarity_mae": 0.3735,
+        "polarity_rmse": 0.445,
+        "polarity_pearson_r": 0.1847,
+        "mean_confidence": 0.1351,
+        "mean_confidence_correct": 0.1338,
+        "mean_confidence_incorrect": 0.1368,
+        "top50_confidence_accuracy": 0.5435
+      }
+    },
+    "static_image": {
+      "emotion_macro_f1": 0.3616,
+      "emotion_macro_auroc": 0.6187,
+      "valence_mae": 1.2687,
+      "valence_pearson_r": 0.0651,
+      "calibration": {
+        "calibrator_source": "static_image",
+        "uncalibrated_macro_ece": 0.1955,
+        "uncalibrated_mean_brier": 0.2098,
+        "calibrated_macro_ece": 0.1905,
+        "calibrated_mean_brier": 0.2074
+      },
+      "sentiment": {
+        "accuracy": 0.4959,
+        "macro_f1": 0.3742,
+        "weighted_f1": 0.4923,
+        "per_class": {
+          "Negative": {
+            "precision": 0.3793,
+            "recall": 0.352,
+            "f1": 0.3651,
+            "support": 125
+          },
+          "Neutral": {
+            "precision": 0.1481,
+            "recall": 0.1429,
+            "f1": 0.1455,
+            "support": 28
+          },
+          "Positive": {
+            "precision": 0.5982,
+            "recall": 0.6262,
+            "f1": 0.6119,
+            "support": 214
+          }
+        },
+        "confusion_matrix": [
+          [
+            44,
+            6,
+            75
+          ],
+          [
+            9,
+            4,
+            15
+          ],
+          [
+            63,
+            17,
+            134
+          ]
+        ],
+        "class_names": [
+          "Negative",
+          "Neutral",
+          "Positive"
+        ],
+        "polarity_mae": 0.4445,
+        "polarity_rmse": 0.5464,
+        "polarity_pearson_r": 0.0738,
+        "mean_confidence": 0.3128,
+        "mean_confidence_correct": 0.3314,
+        "mean_confidence_incorrect": 0.2946,
+        "top50_confidence_accuracy": 0.5109
+      }
+    },
+    "audio_only": {
+      "emotion_macro_f1": 0.096,
+      "emotion_macro_auroc": 0.5927,
+      "valence_mae": 1.1135,
+      "valence_pearson_r": 0.186,
+      "calibration": {
+        "calibrator_source": "audio_only",
+        "uncalibrated_macro_ece": 0.1892,
+        "uncalibrated_mean_brier": 0.2119,
+        "calibrated_macro_ece": 0.1844,
+        "calibrated_mean_brier": 0.2094
+      },
+      "sentiment": {
+        "accuracy": 0.5913,
+        "macro_f1": 0.2801,
+        "weighted_f1": 0.4652,
+        "per_class": {
+          "Negative": {
+            "precision": 0.5833,
+            "recall": 0.056,
+            "f1": 0.1022,
+            "support": 125
+          },
+          "Neutral": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 28
+          },
+          "Positive": {
+            "precision": 0.5915,
+            "recall": 0.9813,
+            "f1": 0.7381,
+            "support": 214
+          }
+        },
+        "confusion_matrix": [
+          [
+            7,
+            0,
+            118
+          ],
+          [
+            1,
+            0,
+            27
+          ],
+          [
+            4,
+            0,
+            210
+          ]
+        ],
+        "class_names": [
+          "Negative",
+          "Neutral",
+          "Positive"
+        ],
+        "polarity_mae": 0.37,
+        "polarity_rmse": 0.4429,
+        "polarity_pearson_r": 0.1705,
+        "mean_confidence": 0.0362,
+        "mean_confidence_correct": 0.0364,
+        "mean_confidence_incorrect": 0.0359,
+        "top50_confidence_accuracy": 0.6196
+      }
+    },
+    "text_only_note": "EmoReact_V_1.0 contains 0 text transcripts across all splits; text_only head cannot be evaluated on real text."
+  }
+}

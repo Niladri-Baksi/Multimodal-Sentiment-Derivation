@@ -276,3 +276,67 @@ def test_streamlit_inference_routes_and_calibrated_consistency(monkeypatch, tmp_
     assert legacy_img["calibrator_source"] == "multimodal_fallback"
     for row in legacy_img["emotions"]:
         assert row["confidence"] == pytest.approx(abs(2.0 * row["probability"] - 1.0), abs=1e-3)
+
+
+def test_calibrate_checkpoint_preserves_weights_and_adds_branch_calibrators(monkeypatch, tmp_path):
+    """Verify calibrate_checkpoint_file adds branch calibrators without changing model weights."""
+    from scripts.calibrate_checkpoint import calibrate_checkpoint_file
+    from sentiment_derivation.encoders import video_encoder
+    from sentiment_derivation.utils.config import load_config
+
+    monkeypatch.setattr(
+        video_encoder,
+        "models",
+        SimpleNamespace(
+            resnet18=lambda **kwargs: _DummyVideoBackbone(),
+            ResNet18_Weights=SimpleNamespace(DEFAULT="DEFAULT"),
+        ),
+    )
+
+    model_cfg = load_config(PROJECT_ROOT / "configs" / "model.yaml")
+    model = MultimodalSentimentModel.from_config(model_cfg, load_encoders=True)
+    orig_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+    ckpt_pt = tmp_path / "test_ckpt.pt"
+    ckpt_pkl = tmp_path / "test_ckpt.pkl"
+    base_payload = {
+        "best_epoch": 12,
+        "best_composite_score": 0.45,
+        "model_state_dict": orig_state,
+        "calibrator_state_dict": MultiLabelTemperatureCalibrator(num_emotions=8).state_dict(),
+        "history": [{"epoch": 1}],
+    }
+    torch.save(base_payload, ckpt_pt)
+    with ckpt_pkl.open("wb") as f:
+        pickle.dump(base_payload, f)
+
+    val_loader = DataLoader(_ValDataset(16), batch_size=8, shuffle=False)
+    status = calibrate_checkpoint_file(
+        checkpoint_pt_path=ckpt_pt,
+        model_cfg=model_cfg,
+        val_loader=val_loader,
+        device=torch.device("cpu"),
+        min_samples=10,
+        load_encoders=True,
+    )
+    assert status["static_image"]["status"] == "fitted"
+    assert status["text_only"]["status"] == "skipped_insufficient_data"
+
+    # Wait — verify weights inside both .pt and .pkl match original weights tensor-for-tensor
+    updated_pt = torch.load(ckpt_pt, map_location="cpu", weights_only=False)
+    with ckpt_pkl.open("rb") as f:
+        updated_pkl = pickle.load(f)
+
+    for payload in (updated_pt, updated_pkl):
+        assert payload["best_epoch"] == 12
+        assert payload["best_composite_score"] == 0.45
+        assert payload["history"] == [{"epoch": 1}]
+        assert set(payload["branch_calibrators_state_dict"].keys()) == {
+            "multimodal_fusion",
+            "video_only",
+            "static_image",
+            "audio_only",
+        }
+        for k, tensor in orig_state.items():
+            assert torch.equal(payload["model_state_dict"][k], tensor)
+
