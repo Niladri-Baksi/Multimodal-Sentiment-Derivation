@@ -1,6 +1,6 @@
 {
-  "execution_timestamp": "2026-11-03 01:27:49",
-  "elapsed_seconds": 13.26,
+  "execution_timestamp": "2026-11-29 02:33:19",
+  "elapsed_seconds": 169.84,
   "total_samples": 1102,
   "split_counts": {
     "train": 432,
@@ -120,7 +120,7 @@
   },
   "modality_availability": {
     "video": 1102,
-    "audio": 0,
+    "audio": 1102,
     "text": 0,
     "visual_features": 1102
   },

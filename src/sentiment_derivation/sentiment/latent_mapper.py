@@ -199,9 +199,9 @@ class LatentSentimentMapper(nn.Module):
         self,
         gated_features: torch.Tensor,
         emotion_probabilities: torch.Tensor,
-        emotion_confidence: torch.Tensor,
-        delta_emotion: torch.Tensor,
-        persistence: torch.Tensor,
+        emotion_confidence: Optional[torch.Tensor] = None,
+        delta_emotion: Optional[torch.Tensor] = None,
+        persistence: Optional[torch.Tensor] = None,
         transition_embedding: Optional[torch.Tensor] = None,
         affective_state: Optional[torch.Tensor] = None,
         valence: Optional[torch.Tensor] = None,
@@ -211,9 +211,12 @@ class LatentSentimentMapper(nn.Module):
         Args:
             gated_features: Uncertainty-gated representation shaped ``[B, T, feature_dim]`` or ``[B, feature_dim]``.
             emotion_probabilities: Predicted probabilities shaped ``[B, T, num_emotions]``.
-            emotion_confidence: Emotion-wise confidence shaped ``[B, T, num_emotions]``.
-            delta_emotion: Temporal velocity/transitions shaped ``[B, T, num_emotions]``.
-            persistence: Emotion persistence shaped ``[B, T, num_emotions]``.
+            emotion_confidence: Optional emotion-wise confidence shaped ``[B, T, num_emotions]``.
+                If None, canonical margin confidence |2p - 1| is derived.
+            delta_emotion: Optional temporal velocity/transitions shaped ``[B, T, num_emotions]``.
+                If None, first-order temporal differences are computed.
+            persistence: Optional emotion persistence shaped ``[B, T, num_emotions]``.
+                If None, emotion_probabilities is substituted.
             transition_embedding: Transition features shaped ``[B, T, transition_dim]``.
                 If None, zeros are substituted.
             affective_state: Dense affective state shaped ``[B, T, affective_dim]``.
@@ -235,9 +238,25 @@ class LatentSentimentMapper(nn.Module):
             )
 
         prob_3d, _ = self._ensure_3d(emotion_probabilities)
-        conf_3d, _ = self._ensure_3d(emotion_confidence)
-        delta_3d, _ = self._ensure_3d(delta_emotion)
-        pers_3d, _ = self._ensure_3d(persistence)
+
+        if emotion_confidence is None:
+            conf_3d = torch.abs(2.0 * prob_3d - 1.0)
+        else:
+            conf_3d, _ = self._ensure_3d(emotion_confidence)
+
+        if delta_emotion is None:
+            if steps > 1:
+                delta_3d = torch.zeros_like(prob_3d)
+                delta_3d[:, 1:, :] = prob_3d[:, 1:, :] - prob_3d[:, :-1, :]
+            else:
+                delta_3d = torch.zeros_like(prob_3d)
+        else:
+            delta_3d, _ = self._ensure_3d(delta_emotion)
+
+        if persistence is None:
+            pers_3d = prob_3d.clone()
+        else:
+            pers_3d, _ = self._ensure_3d(persistence)
 
         for name, t in (
             ("emotion_probabilities", prob_3d),

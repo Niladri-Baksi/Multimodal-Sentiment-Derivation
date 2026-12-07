@@ -435,3 +435,134 @@ def test_from_config_instantiation():
     assert mapper.latent_dim == 128
     assert head.temperature == 1.1
     assert isinstance(pipeline, SentimentDerivationPipeline)
+
+
+def test_latent_sentiment_mapper_varying_sequence_lengths():
+    """Verify LatentSentimentMapper on T=1 and T=32 with minimal inputs."""
+    mapper = LatentSentimentMapper(
+        feature_dim=64,
+        transition_dim=64,
+        num_emotions=8,
+        latent_dim=64,
+        hidden_dim=32,
+    )
+
+    # T=1
+    out_t1 = mapper(
+        gated_features=torch.randn(2, 1, 64),
+        emotion_probabilities=torch.rand(2, 1, 8),
+    )
+    assert out_t1.latent_sequence.shape == (2, 1, 64)
+    assert out_t1.latent_representation.shape == (2, 64)
+    assert out_t1.temporal_attention_weights.shape == (2, 1, 1)
+
+    # T=32
+    out_t32 = mapper(
+        gated_features=torch.randn(1, 32, 64),
+        emotion_probabilities=torch.rand(1, 32, 8),
+    )
+    assert out_t32.latent_sequence.shape == (1, 32, 64)
+    assert out_t32.latent_representation.shape == (1, 64)
+    assert torch.allclose(out_t32.temporal_attention_weights.sum(dim=1), torch.ones(1, 1), atol=1e-5)
+
+
+def test_sentiment_head_temperature_and_extreme_confidence_bounds():
+    """Verify temperature scaling and confidence metric mathematical bounds."""
+    head_low_temp = SentimentHead(latent_dim=32, num_classes=3, temperature=0.1)
+    head_high_temp = SentimentHead(latent_dim=32, num_classes=3, temperature=5.0)
+
+    z = torch.randn(2, 32)
+    out_low = head_low_temp(z)
+    out_high = head_high_temp(z)
+
+    # Low temperature produces sharper distributions (higher max probability)
+    assert torch.all(out_low.sentiment_probabilities.max(dim=-1).values >= out_high.sentiment_probabilities.max(dim=-1).values)
+
+    # All probabilities must sum to 1.0
+    assert torch.allclose(out_low.sentiment_probabilities.sum(dim=-1), torch.ones(2), atol=1e-5)
+    assert torch.allclose(out_high.sentiment_probabilities.sum(dim=-1), torch.ones(2), atol=1e-5)
+
+    # Test confidence mathematical bounds:
+    # 1. Perfectly confident one-hot distribution
+    one_hot_probs = torch.tensor([[1.0, 0.0, 0.0]])
+    head_low_temp.confidence_method = "margin"
+    c_margin = head_low_temp._estimate_sentiment_confidence(one_hot_probs)
+    head_low_temp.confidence_method = "max_prob"
+    c_max = head_low_temp._estimate_sentiment_confidence(one_hot_probs)
+    head_low_temp.confidence_method = "entropy"
+    c_ent = head_low_temp._estimate_sentiment_confidence(one_hot_probs)
+    assert torch.allclose(c_margin, torch.tensor([1.0]))
+    assert torch.allclose(c_max, torch.tensor([1.0]))
+    assert torch.allclose(c_ent, torch.tensor([1.0]))
+
+    # 2. Maximum uncertainty uniform distribution
+    uniform_probs = torch.tensor([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]])
+    head_low_temp.confidence_method = "margin"
+    c_margin_u = head_low_temp._estimate_sentiment_confidence(uniform_probs)
+    head_low_temp.confidence_method = "entropy"
+    c_ent_u = head_low_temp._estimate_sentiment_confidence(uniform_probs)
+    assert torch.allclose(c_margin_u, torch.tensor([0.0]), atol=1e-5)
+    assert torch.allclose(c_ent_u, torch.tensor([0.0]), atol=1e-5)
+
+
+def test_valence_to_sentiment_label_boundary_values():
+    """Verify exact thresholds for EmoReact valence mapping to sentiment."""
+    # Midpoint = 4.0, neutral_margin = 0.25 -> bounds [3.75, 4.25]
+    c_neg, l_neg, s_neg = valence_to_sentiment_label(3.74)
+    assert c_neg == 0 and l_neg == "Negative" and s_neg < 0.0
+
+    c_neu_lower, l_neu_lower, _ = valence_to_sentiment_label(3.75)
+    assert c_neu_lower == 1 and l_neu_lower == "Neutral"
+
+    c_neu_mid, l_neu_mid, s_neu_mid = valence_to_sentiment_label(4.0)
+    assert c_neu_mid == 1 and l_neu_mid == "Neutral" and abs(s_neu_mid) < 1e-5
+
+    c_neu_upper, l_neu_upper, _ = valence_to_sentiment_label(4.25)
+    assert c_neu_upper == 1 and l_neu_upper == "Neutral"
+
+    c_pos, l_pos, s_pos = valence_to_sentiment_label(4.26)
+    assert c_pos == 2 and l_pos == "Positive" and s_pos > 0.0
+
+    # Test clipping beyond scale: [1.0, 7.0]
+    _, _, s_min = valence_to_sentiment_label(0.5)
+    assert s_min == -1.0
+    _, _, s_max = valence_to_sentiment_label(8.5)
+    assert s_max == 1.0
+
+
+def test_sentiment_loss_backpropagation_and_optimization_step():
+    """Verify loss computation and full optimization step through LatentMapper + SentimentHead."""
+    mapper = LatentSentimentMapper(feature_dim=64, num_emotions=8, latent_dim=64)
+    head = SentimentHead(latent_dim=64, num_classes=3)
+    optimizer = torch.optim.Adam(list(mapper.parameters()) + list(head.parameters()), lr=1e-3)
+
+    # Forward
+    gated = torch.randn(4, 8, 64)
+    probs = torch.rand(4, 8, 8)
+    latent_out = mapper(gated_features=gated, emotion_probabilities=probs)
+    sent_out = head(latent_out.latent_representation)
+
+    # Losses
+    ce_loss = torch.nn.functional.cross_entropy(
+        sent_out.sentiment_logits,
+        torch.tensor([0, 1, 2, 1], dtype=torch.long),
+    )
+    mse_loss = torch.nn.functional.mse_loss(
+        sent_out.sentiment_score,
+        torch.tensor([[-0.8], [0.0], [0.9], [0.1]]),
+    )
+    total_loss = ce_loss + mse_loss
+
+    optimizer.zero_grad()
+    total_loss.backward()
+
+    # Verify all parameters received valid gradients
+    for name, p in mapper.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"NaN in {name} grad"
+    for name, p in head.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"NaN in {name} grad"
+
+    optimizer.step()
+

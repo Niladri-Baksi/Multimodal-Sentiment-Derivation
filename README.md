@@ -229,21 +229,27 @@ Multimodal-Sentiment-Derivation/
 │       │   ├── __init__.py
 │       │   ├── temporal_encoder.py         # BiLSTM sequence encoder (128-dim)
 │       │   └── transition_analyzer.py      # Delta emotion, persistence EMA & temporal attention
-│       └── sentiment/
+│       ├── sentiment/
+│       │   ├── __init__.py
+│       │   ├── latent_mapper.py            # 4-stream latent affective/sentiment synthesis
+│       │   └── sentiment_head.py           # 3-class sentiment head & valence-to-sentiment
+│       └── integration/
 │           ├── __init__.py
-│           ├── latent_mapper.py            # 4-stream latent affective/sentiment synthesis
-│           └── sentiment_head.py           # 3-class sentiment head & valence-to-sentiment
+│           ├── model.py                    # End-to-end MultimodalSentimentModel (Stages 1-9)
+│           └── pipeline.py                 # MultimodalSentimentPipeline inference engine
 │
 ├── scripts/
-│   └── prepare_data.py                     # Preprocessing execution script
+│   ├── prepare_data.py                     # Preprocessing execution script
+│   └── predict.py                          # Baseline model inference & smoke demo script
 │
 ├── tests/
-│   ├── test_data.py                        # 12 unit tests for dataset preprocessing
-│   ├── test_fusion.py                      # 13 tests for alignment & cross-modal fusion
-│   ├── test_emotion.py                     # 15 tests for affective state & emotion derivation
-│   ├── test_uncertainty.py                 # 9 tests for calibration, ECE & gating
-│   ├── test_temporal.py                    # 7 tests for BiLSTM & transition analyzer
-│   └── test_sentiment.py                   # 13 tests for latent mapper & sentiment derivation
+│   ├── test_data.py                        # Dataset loading and validation tests
+│   ├── test_fusion.py                      # Alignment & cross-modal fusion tests
+│   ├── test_emotion.py                     # Affective state & emotion derivation tests
+│   ├── test_uncertainty.py                 # Calibration, ECE & gating tests
+│   ├── test_temporal.py                    # 10 tests for BiLSTM, velocity & persistence
+│   ├── test_sentiment.py                   # 17 tests for latent mapper & sentiment derivation
+│   └── test_integration.py                 # 7 tests for end-to-end baseline model & pipeline
 │
 ├── experiments/
 │   └── README.md                           # Experimentation protocols & notebook catalog
@@ -274,12 +280,19 @@ python scripts/prepare_data.py
 ```
 *(To additionally extract standardized 16 kHz mono WAV audio files, append `--extract-audio`)*
 
-### 3. Run Automated Tests
-Execute the comprehensive 69-test automated suite across all implemented stages:
+### 3. Run End-to-End Baseline Model Inference
+Execute immediate inference using the unified Phase 9 baseline model:
+```powershell
+python scripts/predict.py --demo
+```
+*(Runs full 9-stage derivation on multimodal inputs and outputs predicted sentiment, confidence, continuous polarity, valence, and key contributing emotions)*
+
+### 4. Run Automated Test Suite
+Execute the comprehensive automated test suite across all implemented stages:
 ```powershell
 python -m pytest tests/ -v
 ```
-*(Currently: 67 passed, 2 CUDA tests skipped cleanly when running on CPU environments)*
+*(Currently: 278 passed, 6 skipped cleanly on CPU environments)*
 
 ### 4. Interactive Experimentation
 Launch Jupyter Notebook to explore the interactive, self-contained experiment notebooks:
