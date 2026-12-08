@@ -450,3 +450,91 @@ class MultiLabelTemperatureCalibrator(nn.Module):
             emotion_names=cfg.get("emotion_names", None),
             initial_temperature=cfg.get("initial_temperature", 1.0),
         )
+
+
+CALIBRATION_BRANCHES: Tuple[str, ...] = (
+    "multimodal_fusion",
+    "video_only",
+    "static_image",
+    "audio_only",
+    "text_only",
+)
+
+
+def compute_calibrated_emotion_stats(
+    emotion_logits: torch.Tensor,
+    calibrator: Optional[MultiLabelTemperatureCalibrator] = None,
+    *,
+    method: str = "margin",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute calibrated probabilities, confidence, and uncertainty from one tensor.
+
+    Ensures displayed ``probability``, ``confidence``, and ``uncertainty`` are
+    strictly derived from the exact same calibrated probability values.
+
+    Args:
+        emotion_logits: Raw logits shaped ``[B, T, K]``, ``[B, K]``, or ``[T, K]``.
+        calibrator: Optional fitted :class:`MultiLabelTemperatureCalibrator`. If ``None``,
+            uncalibrated ``torch.sigmoid(emotion_logits)`` is used.
+        method: ``"margin"`` (``|2p - 1|``) or ``"entropy"`` (``1 - H_2(p)``).
+
+    Returns:
+        Tuple of ``(probabilities, confidence, uncertainty)`` matching ``emotion_logits`` shape.
+    """
+    if method not in ("margin", "entropy"):
+        raise ValueError(f"method must be 'margin' or 'entropy'; got {method!r}.")
+
+    if calibrator is not None:
+        probs = calibrator(emotion_logits)
+    else:
+        probs = torch.sigmoid(emotion_logits)
+
+    if method == "margin":
+        confidence = torch.abs(2.0 * probs - 1.0)
+        uncertainty = 1.0 - confidence
+    else:
+        eps = 1e-7
+        p_clamped = torch.clamp(probs, min=eps, max=1.0 - eps)
+        entropy = -(
+            p_clamped * torch.log2(p_clamped)
+            + (1.0 - p_clamped) * torch.log2(1.0 - p_clamped)
+        )
+        uncertainty = torch.clamp(entropy, min=0.0, max=1.0)
+        confidence = 1.0 - uncertainty
+
+    return probs, confidence, uncertainty
+
+
+def select_branch_calibrator(
+    branch_calibrators: Optional[Mapping[str, MultiLabelTemperatureCalibrator]],
+    route: str,
+    *,
+    fallback: Optional[MultiLabelTemperatureCalibrator] = None,
+) -> Tuple[Optional[MultiLabelTemperatureCalibrator], str]:
+    """Select the calibrator matching the active inference route with safe fallback.
+
+    Returns ``(calibrator_or_none, source_label)`` where ``source_label`` indicates
+    whether an exact branch calibrator, legacy multimodal fallback, or identity
+    calibration was used.
+    """
+    route_aliases = {
+        "auto": "multimodal_fusion",
+        "multimodal": "multimodal_fusion",
+        "multimodal_fusion": "multimodal_fusion",
+        "visual": "static_image",
+        "static_image": "static_image",
+        "video_only": "video_only",
+        "audio": "audio_only",
+        "audio_only": "audio_only",
+        "text": "text_only",
+        "text_only": "text_only",
+    }
+    canonical_route = route_aliases.get(route, route)
+
+    if branch_calibrators and canonical_route in branch_calibrators:
+        return branch_calibrators[canonical_route], canonical_route
+    if fallback is not None:
+        return fallback, "multimodal_fallback"
+    if branch_calibrators and "multimodal_fusion" in branch_calibrators:
+        return branch_calibrators["multimodal_fusion"], "multimodal_fallback"
+    return None, "identity_uncalibrated"

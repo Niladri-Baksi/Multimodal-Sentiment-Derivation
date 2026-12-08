@@ -1,14 +1,15 @@
-"""Execution script for Phase 10 Training & Phase 11 Evaluation on EmoReact.
+"""Execution script for Modality-Adaptive Training & Evaluation on EmoReact.
 
 Main entry point to:
 1. Load model and training configs (`configs/model.yaml`, `configs/training.yaml`).
-2. Extract/load cached frozen ResNet-18 visual features & Log-Mel spectrograms
-   across train, val, and test splits (`data/processed/feature_cache/`).
-3. Train `MultimodalSentimentModel` with multi-task emotion, valence, and sentiment losses.
-4. Fit `MultiLabelTemperatureCalibrator` strictly on validation logits.
-5. Save best checkpoint to `checkpoints/best_baseline_model.pt`.
-6. Evaluate all canonical modules on `val` and `test` splits and persist metrics reports
-   to `experiments/results/`.
+2. Extract/load cached frozen ResNet-18 visual features & Log-Mel spectrograms.
+3. Compute smoothed sqrt class-imbalance weights on the train split only.
+4. Train `MultimodalSentimentModel` with modality dropout, quality augmentations,
+   focal imbalance losses, and auxiliary unimodal losses (`visual`, `audio`, `text`).
+5. Fit `MultiLabelTemperatureCalibrator` strictly on validation logits.
+6. Evaluate Multimodal Fusion + Independent Unimodal Branches (`video_only`,
+   `static_image`, `audio_only`) on validation and held-out test splits, and compare
+   against `experiments/results/baseline_evaluation_report.json` when available.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import Any, Dict
 
 import torch
 from torch.utils.data import DataLoader
@@ -27,7 +29,11 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from sentiment_derivation.integration.model import MultimodalSentimentModel  # noqa: E402
 from sentiment_derivation.training import (  # noqa: E402
+    AugmentationConfig,
     CachedMultimodalDataset,
+    ModalityAugmenter,
+    ModalityDropout,
+    ModalityDropoutConfig,
     MultiTaskSentimentLoss,
     MultimodalTrainer,
     compute_emotion_pos_weights,
@@ -44,7 +50,7 @@ logger = logging.getLogger("train")
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Phase 10 & 11: Train and Evaluate Multimodal Sentiment Model"
+        description="Modality-Adaptive Multimodal Training & Evaluation on EmoReact"
     )
     parser.add_argument(
         "--training-config",
@@ -78,6 +84,61 @@ def _resolve_device(device_pref: str) -> torch.device:
     return torch.device(device_pref)
 
 
+def _compare_with_baseline(
+    adaptive_test: Dict[str, Any],
+    baseline_path: Path,
+) -> Dict[str, Any]:
+    """Compare measured adaptive test metrics against saved baseline metrics."""
+    if not baseline_path.is_file():
+        return {"available": False, "reason": f"Baseline report not found at {baseline_path}"}
+    with baseline_path.open("r", encoding="utf-8") as f:
+        baseline = json.load(f)
+    base_test = baseline.get("test_metrics", {})
+    if not base_test:
+        return {"available": False, "reason": "Baseline report has no test_metrics section."}
+
+    b_sent = base_test["stage9_sentiment"]
+    a_sent = adaptive_test["stage9_sentiment"]
+    b_emo = base_test["stage4_emotion"]
+    a_emo = adaptive_test["stage4_emotion"]
+    b_val = base_test["stage4_valence"]
+    a_val = adaptive_test["stage4_valence"]
+
+    return {
+        "available": True,
+        "baseline_report": str(baseline_path),
+        "multimodal_sentiment_accuracy": {
+            "baseline": b_sent["accuracy"],
+            "adaptive": a_sent["accuracy"],
+            "delta": round(a_sent["accuracy"] - b_sent["accuracy"], 4),
+        },
+        "multimodal_sentiment_macro_f1": {
+            "baseline": b_sent["macro_f1"],
+            "adaptive": a_sent["macro_f1"],
+            "delta": round(a_sent["macro_f1"] - b_sent["macro_f1"], 4),
+        },
+        "multimodal_emotion_macro_f1": {
+            "baseline": b_emo["macro_f1"],
+            "adaptive": a_emo["macro_f1"],
+            "delta": round(a_emo["macro_f1"] - b_emo["macro_f1"], 4),
+        },
+        "multimodal_emotion_macro_auroc": {
+            "baseline": b_emo["macro_auroc"],
+            "adaptive": a_emo["macro_auroc"],
+            "delta": (
+                round(a_emo["macro_auroc"] - b_emo["macro_auroc"], 4)
+                if a_emo["macro_auroc"] is not None and b_emo["macro_auroc"] is not None
+                else None
+            ),
+        },
+        "multimodal_valence_mae": {
+            "baseline": b_val["mae"],
+            "adaptive": a_val["mae"],
+            "delta": round(a_val["mae"] - b_val["mae"], 4),
+        },
+    }
+
+
 def main() -> None:
     configure_logging(name="train", level="INFO")
     configure_logging(name="sentiment_derivation", level="INFO")
@@ -95,14 +156,15 @@ def main() -> None:
     paths_cfg = train_cfg.get("paths", {})
     data_cfg = train_cfg.get("data", {})
     opt_cfg = train_cfg.get("optimization", {})
-    loss_cfg = train_cfg.get("loss_weights", {})
+    imb_cfg = train_cfg.get("class_imbalance", {})
     sent_cfg = train_cfg.get("sentiment_mapping", {})
     cal_cfg = train_cfg.get("calibration", {})
 
     manifest_path = PROJECT_ROOT / paths_cfg.get("manifest_path", "data/processed/processed_manifest.json")
     cache_dir = PROJECT_ROOT / paths_cfg.get("feature_cache_dir", "data/processed/feature_cache")
     ckpt_dir = PROJECT_ROOT / paths_cfg.get("checkpoint_dir", "checkpoints")
-    ckpt_path = ckpt_dir / paths_cfg.get("best_checkpoint_name", "best_baseline_model.pt")
+    ckpt_path = ckpt_dir / paths_cfg.get("best_checkpoint_name", "best_adaptive_model_new.pt")
+    baseline_path = PROJECT_ROOT / paths_cfg.get("baseline_report_path", "experiments/results/baseline_evaluation_report_old.json")
     results_dir = PROJECT_ROOT / paths_cfg.get("results_dir", "experiments/results")
     results_dir.mkdir(parents=True, exist_ok=True)
 
@@ -132,20 +194,23 @@ def main() -> None:
     val_loader = DataLoader(val_ds, batch_size=eval_bs, shuffle=False)
     test_loader = DataLoader(test_ds, batch_size=eval_bs, shuffle=False)
 
-    # 2. Initialize Model (with trainable AudioEncoder + frozen visual backbone handled by cache)
+    # 2. Initialize Model (retains existing encoders, fusion, BiLSTM, transitions, gate & unimodal heads)
     model = MultimodalSentimentModel.from_config(model_cfg, load_encoders=True)
 
-    # 3. Compute class weights from train split only (prevent leakage)
+    # 3. Compute smoothed class weights strictly from train split (prevent leakage)
     pos_weight = None
-    if loss_cfg.get("use_pos_weight", True):
+    if imb_cfg.get("use_pos_weight", True):
         pos_weight = compute_emotion_pos_weights(
             train_ds.emotion_labels,
-            max_pos_weight=float(loss_cfg.get("max_pos_weight", 10.0)),
+            max_pos_weight=float(imb_cfg.get("max_pos_weight", 4.0)),
+            smoothing=str(imb_cfg.get("pos_weight_smoothing", "sqrt")),
         )
     neutral_margin = float(sent_cfg.get("neutral_margin", 0.25))
     sent_class_weights = compute_sentiment_class_weights(
         train_ds.valence,
         neutral_margin=neutral_margin,
+        smoothing=str(imb_cfg.get("sentiment_smoothing", "sqrt")),
+        max_weight=float(imb_cfg.get("max_sentiment_weight", 2.5)),
     )
 
     loss_fn = MultiTaskSentimentLoss.from_config(
@@ -154,10 +219,9 @@ def main() -> None:
         sentiment_class_weights=sent_class_weights,
     )
 
-    # Only optimize trainable parameters (ResNet-18 frozen; AudioEncoder + downstream heads trainable)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     lr = float(opt_cfg.get("learning_rate", 1e-3))
-    weight_decay = float(opt_cfg.get("weight_decay", 1e-4))
+    weight_decay = float(opt_cfg.get("weight_decay", 2e-4))
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
 
     num_epochs = int(args.epochs if args.epochs is not None else opt_cfg.get("num_epochs", 25))
@@ -169,6 +233,9 @@ def main() -> None:
             eta_min=float(opt_cfg.get("min_lr", 1e-5)),
         )
 
+    modality_dropout = ModalityDropout(ModalityDropoutConfig.from_config(train_cfg))
+    augmenter = ModalityAugmenter(AugmentationConfig.from_config(train_cfg))
+
     trainer = MultimodalTrainer(
         model=model,
         loss_fn=loss_fn,
@@ -177,10 +244,12 @@ def main() -> None:
         scheduler=scheduler,
         grad_clip_norm=float(opt_cfg.get("grad_clip_norm", 1.0)),
         neutral_margin=neutral_margin,
+        modality_dropout=modality_dropout,
+        augmenter=augmenter,
     )
 
     logger.info(
-        "Starting training for %d epochs on %d train / %d val samples...",
+        "Starting modality-adaptive training for %d epochs (%d train / %d val)...",
         num_epochs,
         len(train_ds),
         len(val_ds),
@@ -189,12 +258,13 @@ def main() -> None:
         train_loader=train_loader,
         val_loader=val_loader,
         num_epochs=num_epochs,
-        early_stopping_patience=int(opt_cfg.get("early_stopping_patience", 7)),
+        early_stopping_patience=int(opt_cfg.get("early_stopping_patience", 8)),
         checkpoint_path=ckpt_path,
     )
 
-    # 4. Evaluate Best Model on Validation and Held-Out Test Splits
+    # 4. Evaluate Multimodal + Unimodal Branches on Val and Test (with branch calibrators)
     calibrator = train_result["calibrator"]
+    branch_calibrators = train_result.get("branch_calibrators")
     n_bins = int(cal_cfg.get("n_bins", 10))
 
     val_report = evaluate_model(
@@ -202,7 +272,9 @@ def main() -> None:
         dataloader=val_loader,
         device=device,
         calibrator=calibrator,
+        branch_calibrators=branch_calibrators,
         run_gate_ablation=True,
+        evaluate_unimodal_branches=True,
         neutral_margin=neutral_margin,
         n_bins=n_bins,
     )
@@ -211,57 +283,71 @@ def main() -> None:
         dataloader=test_loader,
         device=device,
         calibrator=calibrator,
+        branch_calibrators=branch_calibrators,
         run_gate_ablation=True,
+        evaluate_unimodal_branches=True,
         neutral_margin=neutral_margin,
         n_bins=n_bins,
     )
+    comparison = _compare_with_baseline(test_report, baseline_path)
 
     full_report = {
         "best_epoch": train_result["best_epoch"],
         "best_val_composite_score": train_result["best_composite_score"],
         "split_sizes": {"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+        "branch_calibration_status": train_result.get("branch_calibration_status", {}),
+        "dataset_supervision_note": (
+            "EmoReact_V_1.0 supplies clip-level annotations only (8 binary emotions + continuous valence) "
+            "and 0 text transcripts. Visual and audio unimodal heads are therefore weakly supervised by "
+            "clip-level labels during modality-adaptive training."
+        ),
         "validation_metrics": val_report,
         "test_metrics": test_report,
+        "baseline_comparison": comparison,
     }
 
-    history_path = results_dir / "training_history.json"
+    history_path = results_dir / "adaptive_training_history_new.json"
     with history_path.open("w", encoding="utf-8") as f:
         json.dump(train_result["history"], f, indent=2)
 
-    report_path = results_dir / "baseline_evaluation_report.json"
+    report_path = results_dir / "adaptive_evaluation_report_new.json"
     with report_path.open("w", encoding="utf-8") as f:
         json.dump(full_report, f, indent=2)
 
-    logger.info("Saved training history -> %s", history_path)
-    logger.info("Saved full evaluation report -> %s", report_path)
+    logger.info("Saved adaptive training history -> %s", history_path)
+    logger.info("Saved adaptive evaluation report -> %s", report_path)
 
-    # Print crisp console summary
     s9 = test_report["stage9_sentiment"]
     s4_e = test_report["stage4_emotion"]
     s4_v = test_report["stage4_valence"]
     s6 = test_report["stage6_uncertainty"]
-    s7 = test_report["stage7_uncertainty_gate"]
+    mod_eval = test_report.get("modality_specific_evaluation", {})
 
-    print("\n" + "=" * 68)
-    print("       EMOREACT TEST SET EVALUATION REPORT (BEST EPOCH =", train_result["best_epoch"], ")")
-    print("=" * 68)
-    print(f"  [Stage 9] Sentiment 3-Class Accuracy : {s9['accuracy']:.4f}")
-    print(f"  [Stage 9] Sentiment Macro F1         : {s9['macro_f1']:.4f} (Weighted: {s9['weighted_f1']:.4f})")
-    print(f"  [Stage 9] Polarity MAE / Pearson r   : {s9.get('polarity_mae', 0.0):.4f} / {s9.get('polarity_pearson_r', 0.0):.4f}")
-    print(f"  [Stage 4] Emotion Macro F1 / AUROC   : {s4_e['macro_f1']:.4f} / {s4_e['macro_auroc']}")
-    print(f"  [Stage 4] Valence MAE / Pearson r    : {s4_v['mae']:.4f} / {s4_v['pearson_r']:.4f}")
+    print("\n" + "=" * 72)
+    print(f"    MODALITY-ADAPTIVE TEST REPORT (BEST EPOCH = {train_result['best_epoch']})")
+    print("=" * 72)
+    print(f"  [Multimodal V+A] Sentiment Acc / Macro F1 : {s9['accuracy']:.4f} / {s9['macro_f1']:.4f}")
+    print(f"  [Multimodal V+A] Emotion Macro F1 / AUROC : {s4_e['macro_f1']:.4f} / {s4_e['macro_auroc']}")
+    print(f"  [Multimodal V+A] Valence MAE / Pearson r  : {s4_v['mae']:.4f} / {s4_v['pearson_r']:.4f}")
     print(
-        f"  [Stage 6] Macro ECE (Uncal -> Cal)   : "
+        f"  [Stage 6 Calib]  Macro ECE (Uncal -> Cal) : "
         f"{s6['uncalibrated_macro_ece']:.4f} -> {s6.get('calibrated_macro_ece', s6['macro_ece']):.4f}"
     )
-    if "ablation_ungated_sentiment" in s7:
-        ab = s7["ablation_ungated_sentiment"]
+    for route_name in ("video_only", "static_image", "audio_only"):
+        if route_name in mod_eval:
+            r_s = mod_eval[route_name]["sentiment"]
+            print(
+                f"  [{route_name:<14}] Sentiment Acc={r_s['accuracy']:.4f} F1={r_s['macro_f1']:.4f} | "
+                f"EmoF1={mod_eval[route_name]['emotion_macro_f1']:.4f}"
+            )
+    if comparison.get("available"):
+        print("-" * 72)
         print(
-            f"  [Stage 7] Uncertainty Gate Ablation  : "
-            f"Gated Acc={s9['accuracy']:.4f} vs Ungated={ab['accuracy']:.4f} "
-            f"(delta={ab['accuracy_delta_with_gate']:+.4f})"
+            f"  Baseline Diff -> Acc: {comparison['multimodal_sentiment_accuracy']['delta']:+.4f} | "
+            f"Macro F1: {comparison['multimodal_sentiment_macro_f1']['delta']:+.4f} | "
+            f"Emo F1: {comparison['multimodal_emotion_macro_f1']['delta']:+.4f}"
         )
-    print("=" * 68 + "\n")
+    print("=" * 72 + "\n")
 
 
 if __name__ == "__main__":

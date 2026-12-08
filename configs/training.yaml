@@ -1,15 +1,16 @@
-# Training & Evaluation Configuration for Multimodal Sentiment Derivation
+# Training & Evaluation Configuration for Modality-Adaptive Multimodal Sentiment Derivation
 # Phase 10 (Training & Optimization) & Phase 11 (Evaluation & Experimentation)
 
 seed: 42
-device: "auto" # "auto", "cpu", or "cuda"
+device: "auto"  # "auto", "cpu", or "cuda"
 
 paths:
   manifest_path: "data/processed/processed_manifest.json"
   summary_path: "data/processed/preprocessing_summary.json"
   feature_cache_dir: "data/processed/feature_cache"
   checkpoint_dir: "checkpoints"
-  best_checkpoint_name: "best_baseline_model.pt"
+  best_checkpoint_name: "best_adaptive_model_new.pt"
+  baseline_report_path: "experiments/results/baseline_evaluation_report_old.json"
   results_dir: "experiments/results"
 
 data:
@@ -27,19 +28,56 @@ data:
 optimization:
   num_epochs: 25
   learning_rate: 0.001
-  weight_decay: 0.0001
+  weight_decay: 0.0002
   grad_clip_norm: 1.0
-  early_stopping_patience: 7
+  early_stopping_patience: 8
   min_lr: 0.00001
-  scheduler: "cosine" # "cosine" or "none"
+  scheduler: "cosine"  # "cosine" or "none"
+
+modality_dropout:
+  enabled: true
+  drop_video_prob: 0.20
+  drop_audio_prob: 0.25
+  drop_text_prob: 0.25
+  unimodal_sample_prob: 0.35
+
+augmentation:
+  enabled: true
+  visual_prob: 0.50
+  blur_prob: 0.30
+  brightness_range: [0.75, 1.25]
+  compression_scale_range: [0.45, 0.85]
+  occlusion_prob: 0.30
+  occlusion_max_frac: 0.25
+  feature_noise_std: 0.08
+  feature_frame_drop_prob: 0.15
+  audio_prob: 0.50
+  audio_noise_std: 0.12
+  audio_gain_range: [0.65, 1.35]
+  audio_time_mask_max: 40
+  audio_freq_mask_max: 10
+  text_prob: 0.40
+  text_mask_prob: 0.15
+  text_drop_prob: 0.10
+
+class_imbalance:
+  use_pos_weight: true
+  pos_weight_smoothing: "sqrt"     # "sqrt" (dampened) or "linear"
+  max_pos_weight: 4.0
+  sentiment_smoothing: "sqrt"      # "sqrt" avoids excessive negative/rare-class bias
+  max_sentiment_weight: 2.5
+  focal_gamma_emotion: 2.0
+  focal_gamma_sentiment: 1.5
+  label_smoothing: 0.05
 
 loss_weights:
   emotion_bce: 1.0
   valence_mse: 0.5
   sentiment_ce: 1.5
   sentiment_score_mse: 0.5
-  use_pos_weight: true
-  max_pos_weight: 10.0
+  visual_aux: 0.40
+  audio_aux: 0.35
+  text_aux: 0.35
 
 sentiment_mapping:
   neutral_margin: 0.25

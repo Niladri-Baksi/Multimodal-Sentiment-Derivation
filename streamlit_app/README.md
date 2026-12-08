@@ -1,6 +1,6 @@
 # Streamlit App — Multimodal Sentiment Derivation
 
-Standalone UI folder built on top of `checkpoints/best_baseline_model.pkl`.
+Standalone UI folder built on top of `checkpoints/best_adaptive_model_new.pkl` (with fallback to `checkpoints/best_baseline_model_old.pkl`).
 
 ## Run Locally
 

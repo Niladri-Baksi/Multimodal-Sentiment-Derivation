@@ -37,6 +37,10 @@ from sentiment_derivation.encoders.text_encoder import TextEncoder
 from sentiment_derivation.encoders.video_encoder import VideoEncoder
 from sentiment_derivation.fusion.alignment import AlignedModalities, ModalityAligner
 from sentiment_derivation.fusion.multimodal_fusion import MultimodalFusion
+from sentiment_derivation.integration.unimodal_heads import (
+    UnimodalPredictionHead,
+    UnimodalPredictionOutput,
+)
 from sentiment_derivation.sentiment.latent_mapper import (
     LatentSentimentMapper,
     LatentSentimentOutput,
@@ -78,8 +82,8 @@ class MultimodalModelOutput:
 
     # Latent Affective / Sentiment Representation (Stage 8)
     latent_representation: torch.Tensor
-    latent_sequence: torch.Tensor
-    sentiment_attention_weights: torch.Tensor
+    latent_sequence: Optional[torch.Tensor]
+    sentiment_attention_weights: Optional[torch.Tensor]
 
     # Emotional Understanding & Affective State (Stage 4)
     emotion_probabilities: torch.Tensor
@@ -88,22 +92,28 @@ class MultimodalModelOutput:
     emotion_uncertainty: torch.Tensor
     valence: torch.Tensor
     valence_confidence: torch.Tensor
-    affective_state: torch.Tensor
+    affective_state: Optional[torch.Tensor]
 
-    # Temporal & Transition Representations (Stages 5 & 6)
-    delta_emotion: torch.Tensor
-    persistence: torch.Tensor
-    transition_embedding: torch.Tensor
-    transition_attention_weights: torch.Tensor
+    # Temporal & Transition Representations (Stages 5 & 6; None when bypassed for static/unimodal)
+    delta_emotion: Optional[torch.Tensor]
+    persistence: Optional[torch.Tensor]
+    transition_embedding: Optional[torch.Tensor]
+    transition_attention_weights: Optional[torch.Tensor]
 
-    # Uncertainty Gating (Stage 7)
-    gated_features: torch.Tensor
-    gate_weights: torch.Tensor
-    temporal_saliency: torch.Tensor
+    # Uncertainty Gating (Stage 7; None when bypassed)
+    gated_features: Optional[torch.Tensor]
+    gate_weights: Optional[torch.Tensor]
+    temporal_saliency: Optional[torch.Tensor]
 
     # Modality & Fusion Intermediate Features (Stages 3 & 4)
-    fused_features: torch.Tensor
-    temporal_features: torch.Tensor
+    fused_features: Optional[torch.Tensor]
+    temporal_features: Optional[torch.Tensor]
+
+    # Modality-Adaptive Outputs & Routing Metadata
+    active_route: str = "multimodal_fusion"
+    modality_mask: Optional[torch.Tensor] = None
+    fusion_attention_weights: Optional[torch.Tensor] = None
+    unimodal_outputs: Optional[Dict[str, UnimodalPredictionOutput]] = None
 
     # Metadata & Class Names
     sentiment_labels: Tuple[str, ...] = DEFAULT_SENTIMENT_NAMES
@@ -144,6 +154,10 @@ class MultimodalModelOutput:
             "temporal_saliency": self.temporal_saliency,
             "fused_features": self.fused_features,
             "temporal_features": self.temporal_features,
+            "active_route": self.active_route,
+            "modality_mask": self.modality_mask,
+            "fusion_attention_weights": self.fusion_attention_weights,
+            "unimodal_outputs": self.unimodal_outputs or {},
             "sentiment_labels": self.sentiment_labels,
             "emotion_names": self.emotion_names,
             "metadata": self.metadata or {},
@@ -182,6 +196,11 @@ class MultimodalSentimentModel(nn.Module):
         video_encoder: Optional[VideoEncoder] = None,
         audio_encoder: Optional[AudioEncoder] = None,
         text_encoder: Optional[TextEncoder] = None,
+        visual_head: Optional[UnimodalPredictionHead] = None,
+        audio_head: Optional[UnimodalPredictionHead] = None,
+        text_head: Optional[UnimodalPredictionHead] = None,
+        unimodal_hidden_dim: int = 128,
+        unimodal_dropout: float = 0.2,
     ) -> None:
         """Initialize MultimodalSentimentModel with modular components."""
         super().__init__()
@@ -263,6 +282,26 @@ class MultimodalSentimentModel(nn.Module):
             latent_dim=128,
             num_classes=NUM_SENTIMENT_CLASSES,
             confidence_method="margin",
+        )
+
+        # Lightweight Modality-Specific Prediction Heads (sharing encoders)
+        self.visual_head = visual_head or UnimodalPredictionHead(
+            modality="visual",
+            input_dim=self.aligner.input_dims["video"],
+            hidden_dim=unimodal_hidden_dim,
+            dropout=unimodal_dropout,
+        )
+        self.audio_head = audio_head or UnimodalPredictionHead(
+            modality="audio",
+            input_dim=self.aligner.input_dims["audio"],
+            hidden_dim=unimodal_hidden_dim,
+            dropout=unimodal_dropout,
+        )
+        self.text_head = text_head or UnimodalPredictionHead(
+            modality="text",
+            input_dim=self.aligner.input_dims["text"],
+            hidden_dim=unimodal_hidden_dim,
+            dropout=unimodal_dropout,
         )
 
     @classmethod
@@ -378,6 +417,10 @@ class MultimodalSentimentModel(nn.Module):
             confidence_method=head_cfg.get("confidence_method", "margin"),
         )
 
+        uni_cfg = cfg.get("unimodal_heads", {})
+        unimodal_hidden_dim = int(uni_cfg.get("hidden_dim", 128))
+        unimodal_dropout = float(uni_cfg.get("dropout", 0.2))
+
         video_encoder = None
         audio_encoder = None
         text_encoder = None
@@ -408,62 +451,232 @@ class MultimodalSentimentModel(nn.Module):
             video_encoder=video_encoder,
             audio_encoder=audio_encoder,
             text_encoder=text_encoder,
+            unimodal_hidden_dim=unimodal_hidden_dim,
+            unimodal_dropout=unimodal_dropout,
+        )
+
+    @staticmethod
+    def _wrap_unimodal_as_model_output(
+        uni_out: UnimodalPredictionOutput,
+        *,
+        route_name: str,
+        unimodal_outputs: Dict[str, UnimodalPredictionOutput],
+        modality_mask: torch.Tensor,
+        batch_size: int,
+        audio_available: bool,
+        text_available: bool,
+        video_available: bool,
+    ) -> MultimodalModelOutput:
+        """Package a unimodal head output into MultimodalModelOutput (temporal bypassed)."""
+        return MultimodalModelOutput(
+            sentiment=uni_out.sentiment,
+            sentiment_class=uni_out.sentiment_class,
+            sentiment_probabilities=uni_out.sentiment_probabilities,
+            sentiment_logits=uni_out.sentiment_logits,
+            sentiment_confidence=uni_out.sentiment_confidence,
+            sentiment_score=uni_out.sentiment_score,
+            latent_representation=uni_out.latent_representation,
+            latent_sequence=uni_out.latent_representation.unsqueeze(1),
+            sentiment_attention_weights=None,
+            emotion_probabilities=uni_out.emotion_probabilities.unsqueeze(1),
+            emotion_logits=uni_out.emotion_logits.unsqueeze(1),
+            emotion_confidence=uni_out.emotion_confidence.unsqueeze(1),
+            emotion_uncertainty=uni_out.emotion_uncertainty.unsqueeze(1),
+            valence=uni_out.valence.unsqueeze(1),
+            valence_confidence=uni_out.valence_confidence.unsqueeze(1),
+            affective_state=None,
+            delta_emotion=None,
+            persistence=None,
+            transition_embedding=None,
+            transition_attention_weights=None,
+            gated_features=None,
+            gate_weights=None,
+            temporal_saliency=None,
+            fused_features=None,
+            temporal_features=None,
+            active_route=route_name,
+            modality_mask=modality_mask,
+            fusion_attention_weights=None,
+            unimodal_outputs=unimodal_outputs,
+            metadata={
+                "batch_size": batch_size,
+                "sequence_steps": 1,
+                "temporal_bypassed": True,
+                "video_available": video_available,
+                "audio_available": audio_available,
+                "text_available": text_available,
+            },
         )
 
     def forward(
         self,
         video: Optional[torch.Tensor] = None,
         audio: Optional[torch.Tensor] = None,
-        text: Optional[torch.Tensor] = None,
+        text: Optional[Union[torch.Tensor, Mapping[str, torch.Tensor]]] = None,
         video_features: Optional[torch.Tensor] = None,
         audio_features: Optional[torch.Tensor] = None,
         text_features: Optional[torch.Tensor] = None,
+        *,
+        video_available: Optional[torch.Tensor] = None,
+        audio_available: Optional[torch.Tensor] = None,
+        text_available: Optional[torch.Tensor] = None,
+        is_static_image: bool = False,
+        force_route: Optional[str] = None,
     ) -> MultimodalModelOutput:
-        """Execute full end-to-end forward pass across Stages 1 to 9.
+        """Execute modality-adaptive forward pass across Stages 1 to 9.
 
-        Accepts either raw modality inputs (video, audio, text) or pre-extracted
-        feature embeddings (video_features, audio_features, text_features).
-
-        Args:
-            video: Raw video tensor [B, T_frames, C, H, W] (used if video_features is None).
-            audio: Raw audio tensor [B, 1, n_mels, T_time] (used if audio_features is None).
-            text: Raw text tokens dict or tensor (used if text_features is None).
-            video_features: Pre-extracted visual embeddings [B, T_video, 512].
-            audio_features: Pre-extracted acoustic embeddings [B, T_audio, 128].
-            text_features: Pre-extracted text embeddings [B, T_text, 128] or None.
-
-        Returns:
-            MultimodalModelOutput containing predictions and intermediate vectors from all stages.
+        Automatically routes inputs based on active modalities:
+        - Static image only -> VisualEncoder + visual_head (bypasses BiLSTM & transitions)
+        - Video only -> VisualEncoder + temporal BiLSTM & transition pipeline
+        - Audio only -> AudioEncoder + audio_head
+        - Text only -> TextEncoder + text_head
+        - Multiple modalities (or mixed modality-dropout training batch) ->
+          Available encoders -> ModalityAligner -> MultimodalFusion -> BiLSTM ->
+          Emotion/Affect -> Transitions -> Gate -> LatentMapper -> SentimentHead.
         """
-        # 1. Modality Encoding (if raw inputs provided and encoders available)
+        # 1. Modality Encoding (share existing encoders across unimodal & fusion routes)
         v_feat = video_features
         if v_feat is None and video is not None:
             if self.video_encoder is None:
                 raise ValueError("video input passed but video_encoder is not initialized.")
-            v_res = self.video_encoder(video)
+            if video.ndim == 4:
+                # [B, C, H, W] raw image batch -> treat as static single-frame visual input
+                is_static_image = True
+                video_seq = video.unsqueeze(1)
+            else:
+                video_seq = video
+            v_res = self.video_encoder(video_seq)
             v_feat = v_res["features"] if isinstance(v_res, dict) else v_res
 
         a_feat = audio_features
         if a_feat is None and audio is not None:
             if self.audio_encoder is None:
                 raise ValueError("audio input passed but audio_encoder is not initialized.")
-            a_res = self.audio_encoder(audio)
+            a_res = self.audio_encoder(audio, audio_available=audio_available)
             a_feat = a_res["features"] if isinstance(a_res, dict) else a_res
 
         t_feat = text_features
-        if t_feat is None and text is not None and self.text_encoder is not None:
-            t_res = self.text_encoder(text)
+        if t_feat is None and text is not None:
+            if self.text_encoder is None:
+                raise ValueError("text input passed but text_encoder is not initialized.")
+            if isinstance(text, Mapping):
+                t_res = self.text_encoder(text["input_ids"], text["attention_mask"])
+            elif isinstance(text, (tuple, list)) and len(text) == 2:
+                t_res = self.text_encoder(text[0], text[1])
+            else:
+                raise TypeError("text must be a mapping with input_ids/attention_mask or a 2-tuple.")
             t_feat = t_res["features"] if isinstance(t_res, dict) else t_res
 
-        if v_feat is None:
-            raise ValueError("Either video or video_features must be provided.")
+        if v_feat is None and a_feat is None and t_feat is None:
+            raise ValueError("At least one modality (video/image, audio, or text) must be provided.")
 
-        # 2. Modality Alignment (Stage 3) -> AlignedModalities [B, 16, 128]
-        aligned = self.aligner(video_features=v_feat, audio_features=a_feat, text_features=t_feat)
+        ref = v_feat if v_feat is not None else (a_feat if a_feat is not None else t_feat)
+        assert ref is not None
+        batch_size = ref.shape[0]
+        device = ref.device
+
+        v_mask = (
+            video_available.to(device=device, dtype=torch.bool)
+            if video_available is not None
+            else torch.full((batch_size,), v_feat is not None, dtype=torch.bool, device=device)
+        )
+        a_mask = (
+            audio_available.to(device=device, dtype=torch.bool)
+            if audio_available is not None
+            else torch.full((batch_size,), a_feat is not None, dtype=torch.bool, device=device)
+        )
+        t_mask = (
+            text_available.to(device=device, dtype=torch.bool)
+            if text_available is not None
+            else torch.full((batch_size,), t_feat is not None, dtype=torch.bool, device=device)
+        )
+        modality_mask = torch.stack((v_mask, a_mask, t_mask), dim=1)
+
+        # Compute independent unimodal head predictions for all available streams
+        unimodal_outputs: Dict[str, UnimodalPredictionOutput] = {}
+        if v_feat is not None and bool(v_mask.any()):
+            unimodal_outputs["visual"] = self.visual_head(v_feat)
+        if a_feat is not None and bool(a_mask.any()):
+            unimodal_outputs["audio"] = self.audio_head(a_feat)
+        if t_feat is not None and bool(t_mask.any()):
+            unimodal_outputs["text"] = self.text_head(t_feat)
+
+        has_mixed_masks = any(
+            m is not None and not bool(m.all()) and bool(m.any())
+            for m in (video_available, audio_available, text_available)
+        )
+        num_active_streams = int(bool(v_mask.any())) + int(bool(a_mask.any())) + int(bool(t_mask.any()))
+
+        # Determine execution route
+        route = force_route or "auto"
+        if route == "auto" and not has_mixed_masks and num_active_streams == 1:
+            if bool(v_mask.any()):
+                if is_static_image or (v_feat is not None and v_feat.ndim == 2) or (
+                    v_feat is not None and v_feat.ndim == 3 and v_feat.shape[1] == 1
+                ):
+                    route = "static_image"
+                else:
+                    route = "video_only"
+            elif bool(a_mask.any()):
+                route = "audio_only"
+            elif bool(t_mask.any()):
+                route = "text_only"
+        elif route == "auto":
+            route = "multimodal_fusion"
+
+        if route in ("static_image", "visual") and "visual" in unimodal_outputs:
+            return self._wrap_unimodal_as_model_output(
+                unimodal_outputs["visual"],
+                route_name=route,
+                unimodal_outputs=unimodal_outputs,
+                modality_mask=modality_mask,
+                batch_size=batch_size,
+                video_available=bool(v_mask.any()),
+                audio_available=bool(a_mask.any()),
+                text_available=bool(t_mask.any()),
+            )
+        if route in ("audio", "audio_only") and "audio" in unimodal_outputs:
+            return self._wrap_unimodal_as_model_output(
+                unimodal_outputs["audio"],
+                route_name="audio_only",
+                unimodal_outputs=unimodal_outputs,
+                modality_mask=modality_mask,
+                batch_size=batch_size,
+                video_available=bool(v_mask.any()),
+                audio_available=bool(a_mask.any()),
+                text_available=bool(t_mask.any()),
+            )
+        if route in ("text", "text_only") and "text" in unimodal_outputs:
+            return self._wrap_unimodal_as_model_output(
+                unimodal_outputs["text"],
+                route_name="text_only",
+                unimodal_outputs=unimodal_outputs,
+                modality_mask=modality_mask,
+                batch_size=batch_size,
+                video_available=bool(v_mask.any()),
+                audio_available=bool(a_mask.any()),
+                text_available=bool(t_mask.any()),
+            )
+
+        # Canonical Multimodal Fusion & Temporal Pipeline (for multi-modal or video_only)
+        aligned = self.aligner(
+            video_features=v_feat if bool(v_mask.any()) else None,
+            audio_features=a_feat if bool(a_mask.any()) else None,
+            text_features=t_feat if bool(t_mask.any()) else None,
+            video_available=v_mask if v_feat is not None and bool(v_mask.any()) else None,
+            audio_available=a_mask if a_feat is not None and bool(a_mask.any()) else None,
+            text_available=t_mask if t_feat is not None and bool(t_mask.any()) else None,
+            allow_missing_video=True,
+        )
 
         # 3. Multimodal Fusion (Stage 3) -> [B, 16, 128]
-        fused_dict = self.fusion(aligned)
+        fused_dict = self.fusion(
+            aligned,
+            return_attention_weights=True,
+            allow_missing_video=True,
+        )
         fused_features = fused_dict["features"]
+        fusion_attn = fused_dict.get("attention_weights")
 
         # 4. Temporal Sequence Encoding (Stage 4) -> BiLSTM [B, 16, 128]
         temporal_out = self.temporal_encoder(fused_features)
@@ -532,10 +745,16 @@ class MultimodalSentimentModel(nn.Module):
             temporal_saliency=gate_out.temporal_saliency,
             fused_features=fused_features,
             temporal_features=temp_features,
+            active_route=route,
+            modality_mask=aligned.modality_mask,
+            fusion_attention_weights=fusion_attn,
+            unimodal_outputs=unimodal_outputs,
             metadata={
-                "batch_size": v_feat.shape[0],
-                "sequence_steps": 16,
-                "audio_available": a_feat is not None,
-                "text_available": t_feat is not None,
+                "batch_size": batch_size,
+                "sequence_steps": temp_features.shape[1],
+                "temporal_bypassed": False,
+                "video_available": bool(v_mask.any()),
+                "audio_available": bool(a_mask.any()),
+                "text_available": bool(t_mask.any()),
             },
         )

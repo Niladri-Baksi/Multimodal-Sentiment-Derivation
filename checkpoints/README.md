@@ -21,51 +21,40 @@ When running training scripts or experimental workflows, checkpoints are saved l
 ```text
 checkpoints/
 ├── README.md                           # This documentation file
-│
-├── encoders/
-│   ├── video_resnet18_best.pt         # Fine-tuned ResNet-18 visual weights (if unfreezing)
-│   └── audio_cnn_best.pt              # Trained Log-Mel 2D-CNN audio encoder
-│
-├── emotion/
-│   ├── emotion_classifier_best.pt     # Best multi-label emotion head checkpoint
-│   └── affective_state_best.pt        # Best continuous valence estimator checkpoint
-│
-├── temporal/
-│   ├── temporal_bilstm_best.pt        # Trained BiLSTM sequence encoder
-│   └── transition_analyzer_best.pt    # Trained transition analyzer & persistence weights
-│
-├── uncertainty/
-│   └── temperature_calibrator.pt      # Calibrated temperature vector T_k
-│
-└── pipeline/
-    ├── pipeline_epoch_latest.pt       # Periodic training resumption checkpoint
-    └── pipeline_best.pt               # End-to-end full derivation pipeline (best Val Loss)
+├── best_baseline_model_old.pt          # Historical baseline PyTorch checkpoint
+├── best_baseline_model_old.pkl         # Historical baseline CPU pickle bundle
+├── best_adaptive_model_new.pt          # Modality-adaptive PyTorch checkpoint
+└── best_adaptive_model_new.pkl         # Modality-adaptive CPU pickle bundle (with branch calibrators)
 ```
 
 ---
 
 ## 3. Standard Checkpoint Schema
 
-All saved PyTorch checkpoints must include a standardized metadata dictionary to ensure complete experimental reproducibility:
+All saved adaptive checkpoints include the model weights, validation-fitted calibrators, and training metadata:
 
 ```python
 checkpoint = {
-    "epoch": epoch,
-    "global_step": global_step,
+    "best_epoch": best_epoch,
+    "best_composite_score": best_composite_score,
     "model_state_dict": model.state_dict(),
-    "optimizer_state_dict": optimizer.state_dict(),
-    "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
-    "metrics": {
-        "val_loss": val_loss,
-        "val_macro_f1": val_macro_f1,
-        "val_macro_ece": val_macro_ece,
-        "val_sentiment_acc": val_sentiment_acc,
+    "calibrator_state_dict": calibrator.state_dict(),          # Primary multimodal calibrator
+    "branch_calibrators_state_dict": {                         # Modality-specific val calibrators
+        "multimodal_fusion": ...,
+        "video_only": ...,
+        "static_image": ...,
+        "audio_only": ...,
     },
-    "config": config,                  # Exact copy of configs/model.yaml used
-    "timestamp": "2026-11-11T20:00:00Z",
-    "git_commit": git_hash,
+    "branch_calibration_status": branch_calibration_status,    # Fitted / skipped status per branch
+    "history": history,
 }
-torch.save(checkpoint, "checkpoints/pipeline/pipeline_best.pt")
+torch.save(checkpoint, "checkpoints/best_adaptive_model_new.pt")
+```
+
+To attach or refresh `branch_calibrators_state_dict` on an existing checkpoint strictly using the validation split (without altering model weights):
+
+```powershell
+.\venv\Scripts\python scripts/calibrate_checkpoint.py --checkpoint checkpoints/best_adaptive_model_new.pt
 ```
 
 ---

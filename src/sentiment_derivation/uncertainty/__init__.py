@@ -9,11 +9,14 @@ Implements:
 """
 
 from sentiment_derivation.uncertainty.calibration import (
+    CALIBRATION_BRANCHES,
     CalibrationMetrics,
     MultiLabelTemperatureCalibrator,
     compute_binary_ece,
     compute_brier_score,
+    compute_calibrated_emotion_stats,
     compute_multilabel_ece,
+    select_branch_calibrator,
 )
 from sentiment_derivation.uncertainty.certainty_estimator import (
     UncertaintyEstimator,
@@ -25,11 +28,14 @@ from sentiment_derivation.uncertainty.uncertainty_gate import (
 )
 
 __all__ = [
+    "CALIBRATION_BRANCHES",
     "CalibrationMetrics",
     "MultiLabelTemperatureCalibrator",
     "compute_binary_ece",
     "compute_brier_score",
+    "compute_calibrated_emotion_stats",
     "compute_multilabel_ece",
+    "select_branch_calibrator",
     "UncertaintyEstimator",
     "UncertaintyOutput",
     "UncertaintyAwareGate",

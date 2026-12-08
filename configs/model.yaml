@@ -97,3 +97,8 @@ sentiment_head:
   temperature: 1.0                   # Logit calibration temperature
   confidence_method: "margin"        # "margin" (p_top1 - p_top2), "max_prob", or "entropy"
   neutral_margin: 0.25               # Neutral deadband margin around 4.0 for valence mapping
+
+# Modality-Adaptive Lightweight Unimodal Prediction Heads
+unimodal_heads:
+  hidden_dim: 128                    # Shared intermediate representation width
+  dropout: 0.2                       # Regularization dropout

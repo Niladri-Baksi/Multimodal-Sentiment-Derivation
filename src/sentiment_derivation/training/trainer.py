@@ -42,15 +42,26 @@ from sentiment_derivation.sentiment.sentiment_head import (
     DEFAULT_SENTIMENT_NAMES,
     valence_to_sentiment_label,
 )
+from sentiment_derivation.training.augmentations import (
+    AugmentationConfig,
+    ModalityAugmenter,
+    ModalityDropout,
+    ModalityDropoutConfig,
+)
 from sentiment_derivation.training.losses import (
     MultiTaskSentimentLoss,
     compute_emotion_pos_weights,
+    compute_sentiment_class_weights,
 )
 from sentiment_derivation.training.metrics import (
     compute_all_stage_metrics,
     compute_sentiment_metrics,
 )
-from sentiment_derivation.uncertainty.calibration import MultiLabelTemperatureCalibrator
+from sentiment_derivation.uncertainty.calibration import (
+    CALIBRATION_BRANCHES,
+    MultiLabelTemperatureCalibrator,
+    select_branch_calibrator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -363,8 +374,16 @@ def collect_split_predictions(
     dataloader: DataLoader[Dict[str, Any]],
     device: torch.device,
     neutral_margin: float = 0.25,
+    route: str = "auto",
 ) -> Dict[str, Any]:
-    """Run deterministic inference over a DataLoader and gather tensors across all stages."""
+    """Run deterministic inference over a DataLoader for a specific modality route.
+
+    Supported routes:
+    - ``"auto"`` / ``"multimodal"``: full available modalities via fusion.
+    - ``"video_only"``: video sequence only through temporal BiLSTM pipeline.
+    - ``"static_image"``: middle frame only via visual unimodal head (bypasses BiLSTM).
+    - ``"audio_only"``: audio only via audio unimodal head.
+    """
     model.eval()
     emo_logits_list: List[torch.Tensor] = []
     emo_probs_list: List[torch.Tensor] = []
@@ -382,21 +401,73 @@ def collect_split_predictions(
         v_feat = batch.get("video_features")
         v_raw = batch.get("video")
         audio = batch.get("audio")
+        text = batch.get("text_features")
+
+        if route == "video_only":
+            audio = None
+            text = None
+        elif route == "static_image":
+            audio = None
+            text = None
+            if v_feat is not None and v_feat.ndim == 3:
+                mid = v_feat.shape[1] // 2
+                v_feat = v_feat[:, mid : mid + 1, :]
+            if v_raw is not None and v_raw.ndim == 5:
+                mid = v_raw.shape[1] // 2
+                v_raw = v_raw[:, mid, :, :, :]
+        elif route == "audio_only":
+            v_feat = None
+            v_raw = None
+            text = None
+        elif route == "text_only":
+            v_feat = None
+            v_raw = None
+            audio = None
+
+        if route in ("video_only", "static_image") and v_feat is None and v_raw is None:
+            continue
+        if route == "audio_only" and audio is None:
+            continue
+        if route == "text_only" and text is None:
+            continue
+
         if v_feat is not None:
             v_feat = v_feat.to(device)
         if v_raw is not None:
             v_raw = v_raw.to(device)
         if audio is not None:
             audio = audio.to(device)
+        if text is not None:
+            text = text.to(device)
 
-        out = model(video=v_raw, audio=audio, video_features=v_feat)
+        forced = None
+        if route == "static_image":
+            forced = "static_image"
+        elif route == "audio_only":
+            forced = "audio_only"
+        elif route == "text_only":
+            forced = "text_only"
+
+        out = model(
+            video=v_raw,
+            audio=audio,
+            text_features=text if isinstance(text, torch.Tensor) else None,
+            text=text if isinstance(text, Mapping) else None,
+            video_features=v_feat,
+            is_static_image=(route == "static_image"),
+            force_route=forced,
+        )
 
         # Pool temporal steps cleanly to sample level for split evaluation
-        emo_logits_list.append(out.emotion_logits.mean(dim=1).cpu())
-        emo_probs_list.append(out.emotion_probabilities.mean(dim=1).cpu())
+        emo_l = out.emotion_logits.mean(dim=1) if out.emotion_logits.ndim == 3 else out.emotion_logits
+        emo_p = out.emotion_probabilities.mean(dim=1) if out.emotion_probabilities.ndim == 3 else out.emotion_probabilities
+        val_p = out.valence.mean(dim=1) if out.valence.ndim == 3 else out.valence
+
+        emo_logits_list.append(emo_l.cpu())
+        emo_probs_list.append(emo_p.cpu())
         emo_targets_list.append(batch["emotion_labels"].cpu())
 
-        pred_val_list.append(out.valence.mean(dim=1).squeeze(-1).cpu())
+        pred_val_list.append(val_p.squeeze(-1).cpu())
         target_val_list.append(batch["valence"].cpu())
 
         sent_logits_list.append(out.sentiment_logits.cpu())
@@ -409,7 +480,11 @@ def collect_split_predictions(
         )
         sent_conf_list.append(conf)
         sent_score_list.append(out.sentiment_score.squeeze(-1).cpu())
-        gate_means.append(float(out.temporal_saliency.mean().item()))
+        if out.temporal_saliency is not None:
+            gate_means.append(float(out.temporal_saliency.mean().item()))
+
+    if not emo_logits_list:
+        return {"num_samples": 0}
 
     target_valence = torch.cat(target_val_list, dim=0)
     target_sent_cls, _, target_sent_scores = valence_to_sentiment_label(
@@ -418,6 +493,7 @@ def collect_split_predictions(
     )
 
     return {
+        "num_samples": int(target_valence.shape[0]),
         "emotion_logits": torch.cat(emo_logits_list, dim=0),
         "emotion_probabilities": torch.cat(emo_probs_list, dim=0),
         "emotion_targets": torch.cat(emo_targets_list, dim=0),
@@ -430,8 +506,82 @@ def collect_split_predictions(
         "pred_sentiment_score": torch.cat(sent_score_list, dim=0),
         "target_sentiment_score": torch.tensor(target_sent_scores, dtype=torch.float32),
         "sentiment_confidence": torch.cat(sent_conf_list, dim=0),
-        "mean_gate_activation": float(np.mean(gate_means)) if gate_means else 0.0,
+        "mean_gate_activation": float(np.mean(gate_means)) if gate_means else None,
     }
+
+
+def fit_branch_calibrators(
+    model: MultimodalSentimentModel,
+    val_loader: DataLoader[Dict[str, Any]],
+    device: torch.device,
+    *,
+    branches: Sequence[str] = CALIBRATION_BRANCHES,
+    min_samples: int = 10,
+    neutral_margin: float = 0.25,
+    lr: float = 0.05,
+    max_iter: int = 100,
+) -> Tuple[Dict[str, MultiLabelTemperatureCalibrator], Dict[str, Dict[str, Any]]]:
+    """Fit separate MultiLabelTemperatureCalibrator instances strictly on validation data.
+
+    Safely skips branches with unavailable modalities or fewer than ``min_samples``
+    validation samples without raising errors. Never touches test data.
+    """
+    branch_calibrators: Dict[str, MultiLabelTemperatureCalibrator] = {}
+    branch_status: Dict[str, Dict[str, Any]] = {}
+
+    for branch in branches:
+        collect_route = "auto" if branch == "multimodal_fusion" else branch
+        val_preds = collect_split_predictions(
+            model=model,
+            dataloader=val_loader,
+            device=device,
+            neutral_margin=neutral_margin,
+            route=collect_route,
+        )
+        n_samples = int(val_preds.get("num_samples", 0))
+        if n_samples < min_samples:
+            logger.info(
+                "Skipping temperature calibration for branch %r (val_samples=%d < min_samples=%d).",
+                branch,
+                n_samples,
+                min_samples,
+            )
+            branch_status[branch] = {
+                "status": "skipped_insufficient_data",
+                "val_samples": n_samples,
+                "min_samples": min_samples,
+            }
+            continue
+
+        val_logits = val_preds["emotion_logits"].to(device)
+        val_labels = val_preds["emotion_targets"].to(device)
+        if not bool(torch.isfinite(val_logits).all()) or not bool(torch.isfinite(val_labels).all()):
+            branch_status[branch] = {
+                "status": "skipped_non_finite_logits",
+                "val_samples": n_samples,
+            }
+            continue
+
+        cal = MultiLabelTemperatureCalibrator(
+            num_emotions=len(DEFAULT_EMOTION_NAMES),
+            emotion_names=DEFAULT_EMOTION_NAMES,
+        ).to(device)
+        metrics = cal.fit(
+            val_logits=val_logits,
+            val_labels=val_labels,
+            lr=lr,
+            max_iter=max_iter,
+        )
+        branch_calibrators[branch] = cal
+        branch_status[branch] = {
+            "status": "fitted",
+            "val_samples": n_samples,
+            "calibrated_macro_ece": round(float(metrics.macro_ece), 4),
+            "calibrated_macro_brier": round(float(metrics.macro_brier), 4),
+            "temperatures": {k: round(float(v), 4) for k, v in metrics.temperatures.items()},
+        }
+
+    return branch_calibrators, branch_status
 
 
 def evaluate_model(
@@ -439,16 +589,19 @@ def evaluate_model(
     dataloader: DataLoader[Dict[str, Any]],
     device: torch.device,
     calibrator: Optional[MultiLabelTemperatureCalibrator] = None,
+    branch_calibrators: Optional[Mapping[str, MultiLabelTemperatureCalibrator]] = None,
     run_gate_ablation: bool = True,
+    evaluate_unimodal_branches: bool = True,
     neutral_margin: float = 0.25,
     n_bins: int = 10,
 ) -> Dict[str, Any]:
-    """Evaluate all canonical modules (Stages 4, 6, 7 ablation, 8-9) on a split."""
+    """Evaluate multimodal fusion and each unimodal branch separately."""
     preds = collect_split_predictions(
         model=model,
         dataloader=dataloader,
         device=device,
         neutral_margin=neutral_margin,
+        route="auto",
     )
 
     report = compute_all_stage_metrics(
@@ -469,9 +622,12 @@ def evaluate_model(
     report["stage6_uncertainty"]["uncalibrated_macro_ece"] = report["stage6_uncertainty"]["macro_ece"]
     report["stage6_uncertainty"]["uncalibrated_mean_brier"] = report["stage6_uncertainty"]["mean_brier_score"]
 
-    if calibrator is not None:
+    primary_cal, primary_cal_src = select_branch_calibrator(
+        branch_calibrators, "multimodal_fusion", fallback=calibrator
+    )
+    if primary_cal is not None:
         with torch.no_grad():
-            cal_probs = calibrator(preds["emotion_logits"].to(device)).cpu()
+            cal_probs = primary_cal(preds["emotion_logits"].to(device)).cpu()
         cal_report = compute_all_stage_metrics(
             emotion_probs=cal_probs,
             emotion_targets=preds["emotion_targets"],
@@ -481,16 +637,17 @@ def evaluate_model(
             target_sentiment_classes=preds["target_sentiment_class"],
             n_bins=n_bins,
         )
+        report["stage6_uncertainty"]["calibrator_source"] = primary_cal_src
         report["stage6_uncertainty"]["calibrated_macro_ece"] = cal_report["stage6_uncertainty"]["macro_ece"]
         report["stage6_uncertainty"]["calibrated_mean_brier"] = cal_report["stage6_uncertainty"]["mean_brier_score"]
         report["stage6_uncertainty"]["learned_temperatures"] = {
             name: round(float(t), 4)
-            for name, t in zip(DEFAULT_EMOTION_NAMES, calibrator.temperatures.detach().cpu().tolist())
+            for name, t in zip(DEFAULT_EMOTION_NAMES, primary_cal.temperatures.detach().cpu().tolist())
         }
 
     report["stage7_uncertainty_gate"] = {
         "enabled": bool(model.uncertainty_gate.enabled),
-        "mean_gate_activation": round(preds["mean_gate_activation"], 4),
+        "mean_gate_activation": round(preds["mean_gate_activation"], 4) if preds["mean_gate_activation"] is not None else None,
     }
 
     if run_gate_ablation and model.uncertainty_gate.enabled:
@@ -502,6 +659,7 @@ def evaluate_model(
                 dataloader=dataloader,
                 device=device,
                 neutral_margin=neutral_margin,
+                route="auto",
             )
             ungated_sent = compute_sentiment_metrics(
                 pred_classes=ungated_preds["pred_sentiment_class"],
@@ -521,11 +679,71 @@ def evaluate_model(
         finally:
             model.uncertainty_gate.enabled = original_enabled
 
+    if evaluate_unimodal_branches:
+        modality_reports: Dict[str, Any] = {}
+        for branch_route in ("video_only", "static_image", "audio_only"):
+            b_preds = collect_split_predictions(
+                model=model,
+                dataloader=dataloader,
+                device=device,
+                neutral_margin=neutral_margin,
+                route=branch_route,
+            )
+            b_metrics = compute_all_stage_metrics(
+                emotion_probs=b_preds["emotion_probabilities"],
+                emotion_targets=b_preds["emotion_targets"],
+                pred_valence=b_preds["pred_valence"],
+                target_valence=b_preds["target_valence"],
+                pred_sentiment_classes=b_preds["pred_sentiment_class"],
+                target_sentiment_classes=b_preds["target_sentiment_class"],
+                pred_sentiment_scores=b_preds["pred_sentiment_score"],
+                target_sentiment_scores=b_preds["target_sentiment_score"],
+                sentiment_confidences=b_preds["sentiment_confidence"],
+                emotion_names=DEFAULT_EMOTION_NAMES,
+                sentiment_names=DEFAULT_SENTIMENT_NAMES,
+                n_bins=n_bins,
+            )
+            branch_cal, cal_src = select_branch_calibrator(
+                branch_calibrators, branch_route, fallback=None
+            )
+            branch_cal_info: Dict[str, Any] = {
+                "calibrator_source": cal_src,
+                "uncalibrated_macro_ece": b_metrics["stage6_uncertainty"]["macro_ece"],
+                "uncalibrated_mean_brier": b_metrics["stage6_uncertainty"]["mean_brier_score"],
+            }
+            if branch_cal is not None:
+                with torch.no_grad():
+                    b_cal_probs = branch_cal(b_preds["emotion_logits"].to(device)).cpu()
+                b_cal_metrics = compute_all_stage_metrics(
+                    emotion_probs=b_cal_probs,
+                    emotion_targets=b_preds["emotion_targets"],
+                    pred_valence=b_preds["pred_valence"],
+                    target_valence=b_preds["target_valence"],
+                    pred_sentiment_classes=b_preds["pred_sentiment_class"],
+                    target_sentiment_classes=b_preds["target_sentiment_class"],
+                    n_bins=n_bins,
+                )
+                branch_cal_info["calibrated_macro_ece"] = b_cal_metrics["stage6_uncertainty"]["macro_ece"]
+                branch_cal_info["calibrated_mean_brier"] = b_cal_metrics["stage6_uncertainty"]["mean_brier_score"]
+
+            modality_reports[branch_route] = {
+                "emotion_macro_f1": b_metrics["stage4_emotion"]["macro_f1"],
+                "emotion_macro_auroc": b_metrics["stage4_emotion"]["macro_auroc"],
+                "valence_mae": b_metrics["stage4_valence"]["mae"],
+                "valence_pearson_r": b_metrics["stage4_valence"]["pearson_r"],
+                "calibration": branch_cal_info,
+                "sentiment": b_metrics["stage9_sentiment"],
+            }
+        modality_reports["text_only_note"] = (
+            "EmoReact_V_1.0 contains 0 text transcripts across all splits; text_only head cannot be evaluated on real text."
+        )
+        report["modality_specific_evaluation"] = modality_reports
+
     return report
 
 
 class MultimodalTrainer:
-    """Trainer coordinating optimization, validation calibration, and checkpoint saving."""
+    """Trainer coordinating modality-adaptive optimization, dropout, augmentations, and calibration."""
 
     def __init__(
         self,
@@ -536,6 +754,8 @@ class MultimodalTrainer:
         scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
         grad_clip_norm: float = 1.0,
         neutral_margin: float = 0.25,
+        modality_dropout: Optional[ModalityDropout] = None,
+        augmenter: Optional[ModalityAugmenter] = None,
     ) -> None:
         self.model = model.to(device)
         self.loss_fn = loss_fn.to(device)
@@ -544,9 +764,11 @@ class MultimodalTrainer:
         self.scheduler = scheduler
         self.grad_clip_norm = float(grad_clip_norm)
         self.neutral_margin = float(neutral_margin)
+        self.modality_dropout = modality_dropout or ModalityDropout(ModalityDropoutConfig(enabled=True))
+        self.augmenter = augmenter or ModalityAugmenter(AugmentationConfig(enabled=True))
 
     def train_epoch(self, train_loader: DataLoader[Dict[str, Any]]) -> Dict[str, float]:
-        """Run a single training epoch and return mean losses."""
+        """Run one training epoch with modality dropout, quality augmentations, and aux losses."""
         self.model.train()
         totals = {
             "total_loss": 0.0,
@@ -554,6 +776,9 @@ class MultimodalTrainer:
             "valence_loss": 0.0,
             "sentiment_ce_loss": 0.0,
             "sentiment_score_loss": 0.0,
+            "visual_aux_loss": 0.0,
+            "audio_aux_loss": 0.0,
+            "text_aux_loss": 0.0,
         }
         num_batches = 0
 
@@ -561,19 +786,60 @@ class MultimodalTrainer:
             v_feat = batch.get("video_features")
             v_raw = batch.get("video")
             audio = batch.get("audio")
+            text = batch.get("text_features")
             emo_labels = batch["emotion_labels"].to(self.device)
             valence = batch["valence"].to(self.device)
+            batch_size = emo_labels.shape[0]
+
+            has_video = v_feat is not None or v_raw is not None
+            has_audio = audio is not None
+            has_text = text is not None
 
             if v_feat is not None:
-                v_feat = v_feat.to(self.device)
+                v_feat = self.augmenter.augment_visual_features(v_feat.to(self.device))
             if v_raw is not None:
-                v_raw = v_raw.to(self.device)
+                v_raw = self.augmenter.augment_visual_frames(v_raw.to(self.device))
             if audio is not None:
-                audio = audio.to(self.device)
+                audio = self.augmenter.augment_audio_spectrogram(audio.to(self.device))
+            if isinstance(text, Mapping) and "input_ids" in text and "attention_mask" in text:
+                ids, mask = self.augmenter.augment_text_tokens(
+                    text["input_ids"].to(self.device),
+                    text["attention_mask"].to(self.device),
+                )
+                text = {"input_ids": ids, "attention_mask": mask}
+            elif text is not None:
+                text = text.to(self.device)
+
+            # Sample modality-dropout masks (guarantees >= 1 modality active per sample)
+            v_mask, a_mask, t_mask = self.modality_dropout.sample_masks(
+                batch_size=batch_size,
+                has_video=has_video,
+                has_audio=has_audio,
+                has_text=has_text,
+                device=self.device,
+            )
 
             self.optimizer.zero_grad(set_to_none=True)
-            output = self.model(video=v_raw, audio=audio, video_features=v_feat)
-            loss_out = self.loss_fn(output, emo_labels, valence)
+            output = self.model(
+                video=v_raw,
+                audio=audio,
+                text_features=text if isinstance(text, torch.Tensor) else None,
+                text=text if isinstance(text, Mapping) else None,
+                video_features=v_feat,
+                video_available=v_mask if has_video else None,
+                audio_available=a_mask if has_audio else None,
+                text_available=t_mask if has_text else None,
+            )
+            loss_out = self.loss_fn(
+                output,
+                emo_labels,
+                valence,
+                active_modalities={
+                    "visual": v_mask,
+                    "audio": a_mask,
+                    "text": t_mask,
+                },
+            )
             loss_out.total_loss.backward()
 
             if self.grad_clip_norm > 0.0:
@@ -592,7 +858,7 @@ class MultimodalTrainer:
 
     @torch.no_grad()
     def validate_epoch(self, val_loader: DataLoader[Dict[str, Any]]) -> Dict[str, Any]:
-        """Compute validation loss and key per-stage metrics."""
+        """Compute clean validation loss and multimodal + unimodal metrics."""
         self.model.eval()
         total_loss = 0.0
         num_batches = 0
@@ -622,6 +888,7 @@ class MultimodalTrainer:
             device=self.device,
             calibrator=None,
             run_gate_ablation=False,
+            evaluate_unimodal_branches=True,
             neutral_margin=self.neutral_margin,
         )
         val_metrics["val_loss"] = round(total_loss / max(num_batches, 1), 5)
@@ -635,7 +902,7 @@ class MultimodalTrainer:
         early_stopping_patience: int = 7,
         checkpoint_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
-        """Run full multi-epoch training with early stopping on validation Macro F1 + Acc."""
+        """Run full multi-epoch training balancing multimodal and unimodal validation scores."""
         best_score = -float("inf")
         best_epoch = 0
         best_state: Optional[Dict[str, torch.Tensor]] = None
@@ -654,8 +921,18 @@ class MultimodalTrainer:
             val_mae = val_report["stage4_valence"]["mae"]
             val_loss = val_report["val_loss"]
 
-            # Composite selection metric balancing sentiment accuracy/F1 and emotion recognition
-            composite = 0.5 * sent_acc + 0.3 * sent_f1 + 0.2 * emo_f1
+            mod_eval = val_report.get("modality_specific_evaluation", {})
+            vis_acc = mod_eval.get("static_image", {}).get("sentiment", {}).get("accuracy", 0.0)
+            aud_acc = mod_eval.get("audio_only", {}).get("sentiment", {}).get("accuracy", 0.0)
+
+            # Composite selection metric balancing multimodal & independent unimodal capability
+            composite = (
+                0.40 * sent_acc
+                + 0.25 * sent_f1
+                + 0.15 * emo_f1
+                + 0.10 * vis_acc
+                + 0.10 * aud_acc
+            )
 
             epoch_summary = {
                 "epoch": epoch,
@@ -665,22 +942,24 @@ class MultimodalTrainer:
                 "val_valence_mae": val_mae,
                 "val_sentiment_accuracy": sent_acc,
                 "val_sentiment_macro_f1": sent_f1,
+                "val_static_image_accuracy": vis_acc,
+                "val_audio_only_accuracy": aud_acc,
                 "composite_score": round(composite, 4),
                 "seconds": round(elapsed, 2),
             }
             history.append(epoch_summary)
 
             logger.info(
-                "Epoch %02d/%02d | train_loss=%.4f val_loss=%.4f | "
-                "EmoF1=%.4f ValMAE=%.3f | SentAcc=%.4f SentF1=%.4f (%.1fs)",
+                "Epoch %02d/%02d | loss=%.4f/%.4f | MM Acc=%.4f F1=%.4f | ImgAcc=%.4f AudAcc=%.4f EmoF1=%.4f (%.1fs)",
                 epoch,
                 num_epochs,
                 train_losses["total_loss"],
                 val_loss,
-                emo_f1,
-                val_mae,
                 sent_acc,
                 sent_f1,
+                vis_acc,
+                aud_acc,
+                emo_f1,
                 elapsed,
             )
 
@@ -703,21 +982,23 @@ class MultimodalTrainer:
         if best_state is not None:
             self.model.load_state_dict(best_state)
 
-        # Fit Stage 6 per-emotion temperature calibrator strictly on validation split
-        val_preds = collect_split_predictions(
+        # Fit Stage 6 per-emotion temperature calibrators strictly on validation split
+        branch_calibrators, branch_calibration_status = fit_branch_calibrators(
             model=self.model,
-            dataloader=val_loader,
+            val_loader=val_loader,
             device=self.device,
             neutral_margin=self.neutral_margin,
         )
-        calibrator = MultiLabelTemperatureCalibrator(
-            num_emotions=len(DEFAULT_EMOTION_NAMES),
-            emotion_names=DEFAULT_EMOTION_NAMES,
-        ).to(self.device)
-        calibrator.fit(
-            val_logits=val_preds["emotion_logits"].to(self.device),
-            val_labels=val_preds["emotion_targets"].to(self.device),
-        )
+        calibrator = branch_calibrators.get("multimodal_fusion")
+        if calibrator is None:
+            calibrator = MultiLabelTemperatureCalibrator(
+                num_emotions=len(DEFAULT_EMOTION_NAMES),
+                emotion_names=DEFAULT_EMOTION_NAMES,
+            ).to(self.device)
+
+        branch_cal_states = {
+            branch: cal.state_dict() for branch, cal in branch_calibrators.items()
+        }
 
         if checkpoint_path is not None:
             ckpt_p = Path(checkpoint_path)
@@ -727,6 +1008,8 @@ class MultimodalTrainer:
                 "best_composite_score": best_score,
                 "model_state_dict": self.model.state_dict(),
                 "calibrator_state_dict": calibrator.state_dict(),
+                "branch_calibrators_state_dict": branch_cal_states,
+                "branch_calibration_status": branch_calibration_status,
                 "history": history,
             }
             torch.save(payload, ckpt_p)
@@ -735,6 +1018,10 @@ class MultimodalTrainer:
             pkl_p = ckpt_p.with_suffix(".pkl")
             cpu_state = {k: v.detach().cpu() for k, v in self.model.state_dict().items()}
             cpu_cal = {k: v.detach().cpu() for k, v in calibrator.state_dict().items()}
+            cpu_branch_cals = {
+                branch: {k: v.detach().cpu() for k, v in cal.state_dict().items()}
+                for branch, cal in branch_calibrators.items()
+            }
             with pkl_p.open("wb") as f:
                 pickle.dump(
                     {
@@ -742,6 +1029,8 @@ class MultimodalTrainer:
                         "best_composite_score": best_score,
                         "model_state_dict": cpu_state,
                         "calibrator_state_dict": cpu_cal,
+                        "branch_calibrators_state_dict": cpu_branch_cals,
+                        "branch_calibration_status": branch_calibration_status,
                         "history": history,
                     },
                     f,
@@ -753,16 +1042,6 @@ class MultimodalTrainer:
             "best_composite_score": round(best_score, 4),
             "history": history,
             "calibrator": calibrator,
+            "branch_calibrators": branch_calibrators,
+            "branch_calibration_status": branch_calibration_status,
         }
-
-
-def compute_sentiment_class_weights(
-    valence: torch.Tensor,
-    neutral_margin: float = 0.25,
-) -> torch.Tensor:
-    """Compute inverse-frequency balanced class weights for Negative/Neutral/Positive."""
-    classes, _, _ = valence_to_sentiment_label(valence, neutral_margin=neutral_margin)
-    cls_tensor = torch.tensor(classes, dtype=torch.long)
-    counts = torch.bincount(cls_tensor, minlength=3).to(dtype=torch.float32).clamp(min=1.0)
-    weights = counts.sum() / (3.0 * counts)
-    return weights.clamp(max=5.0)

@@ -1,7 +1,12 @@
-"""Inference utilities for the Multimodal Sentiment Derivation Streamlit UI.
+"""Modality-adaptive inference utilities for the Streamlit UI.
 
-Loads ``checkpoints/best_baseline_model.pkl`` and converts uploaded images,
-videos, audio clips, and optional text into tensors for end-to-end prediction.
+Loads ``checkpoints/best_adaptive_model_new.pkl`` (or fallback ``best_baseline_model_old.pkl``)
+and performs automatic modality detection & routing:
+- Static image only -> VisualEncoder + visual_head (bypasses BiLSTM & transitions)
+- Video only -> VisualEncoder + temporal BiLSTM & transition pipeline
+- Audio only -> AudioEncoder + audio_head
+- Text only -> TextEncoder + text_head
+- Multiple modalities -> Available encoders + MultimodalFusion
 """
 
 from __future__ import annotations
@@ -13,7 +18,6 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import cv2
 import numpy as np
 import torch
 from PIL import Image
@@ -27,7 +31,11 @@ from sentiment_derivation.training.trainer import (
     StandardWavLogMelExtractor,
     _fast_read_uniform_frames,
 )
-from sentiment_derivation.uncertainty.calibration import MultiLabelTemperatureCalibrator
+from sentiment_derivation.uncertainty.calibration import (
+    MultiLabelTemperatureCalibrator,
+    compute_calibrated_emotion_stats,
+    select_branch_calibrator,
+)
 from sentiment_derivation.utils.config import load_config
 
 
@@ -45,7 +53,7 @@ def load_model_from_pkl(
     if not pkl_path.exists():
         raise FileNotFoundError(
             f"Trained model pickle not found at {pkl_path}. "
-            "Run `python scripts/train.py` first to generate checkpoints/best_baseline_model.pkl."
+            "Run `python scripts/train.py` first to generate the checkpoint."
         )
 
     model_cfg = load_config(model_config_path)
@@ -54,7 +62,8 @@ def load_model_from_pkl(
     with pkl_path.open("rb") as f:
         bundle = pickle.load(f)
 
-    model.load_state_dict(bundle["model_state_dict"])
+    # Support partial backward compatibility with pre-adaptive checkpoints safely
+    load_res = model.load_state_dict(bundle["model_state_dict"], strict=False)
     model = model.to(device)
     model.eval()
 
@@ -66,16 +75,30 @@ def load_model_from_pkl(
         calibrator.load_state_dict(bundle["calibrator_state_dict"])
     calibrator.eval()
 
+    branch_calibrators: Dict[str, MultiLabelTemperatureCalibrator] = {}
+    raw_branch_cals = bundle.get("branch_calibrators_state_dict") or {}
+    for branch_name, state in raw_branch_cals.items():
+        b_cal = MultiLabelTemperatureCalibrator(
+            num_emotions=len(DEFAULT_EMOTION_NAMES),
+            emotion_names=DEFAULT_EMOTION_NAMES,
+        ).to(device)
+        b_cal.load_state_dict(state)
+        b_cal.eval()
+        branch_calibrators[branch_name] = b_cal
+
     meta = {
         "best_epoch": bundle.get("best_epoch"),
         "best_composite_score": bundle.get("best_composite_score"),
         "has_text_encoder": model.text_encoder is not None,
+        "missing_keys": list(load_res.missing_keys),
+        "branch_calibrators": branch_calibrators,
+        "available_calibrator_branches": sorted(branch_calibrators.keys()),
     }
     return model, calibrator, meta
 
 
-def _prepare_frames_from_images(image_bytes_list: Sequence[bytes], num_frames: int = 16) -> List[np.ndarray]:
-    """Decode uploaded image files into ``num_frames`` RGB uint8 frames."""
+def _decode_uploaded_images(image_bytes_list: Sequence[bytes]) -> List[np.ndarray]:
+    """Decode uploaded image files into RGB uint8 frames."""
     decoded: List[np.ndarray] = []
     for raw in image_bytes_list:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
@@ -86,11 +109,7 @@ def _prepare_frames_from_images(image_bytes_list: Sequence[bytes], num_frames: i
                 decoded.append(np.array(img.convert("RGB"), dtype=np.uint8, copy=True))
         finally:
             tmp_path.unlink(missing_ok=True)
-
-    if not decoded:
-        return []
-    indices = np.linspace(0, len(decoded) - 1, num_frames, dtype=int)
-    return [decoded[int(i)] for i in indices]
+    return decoded
 
 
 def _extract_wav_with_ffmpeg(src_path: Path, dst_wav: Path) -> bool:
@@ -119,8 +138,9 @@ def _extract_wav_with_ffmpeg(src_path: Path, dst_wav: Path) -> bool:
 @torch.no_grad()
 def run_multimodal_inference(
     model: MultimodalSentimentModel,
-    calibrator: MultiLabelTemperatureCalibrator,
+    calibrator: Optional[MultiLabelTemperatureCalibrator],
     *,
+    branch_calibrators: Optional[Dict[str, MultiLabelTemperatureCalibrator]] = None,
     video_bytes: Optional[bytes] = None,
     video_suffix: str = ".mp4",
     image_bytes_list: Optional[Sequence[bytes]] = None,
@@ -129,7 +149,7 @@ def run_multimodal_inference(
     text_input: Optional[str] = None,
     device: str = "cpu",
 ) -> Dict[str, Any]:
-    """Process any combination of uploaded media and return structured sentiment predictions."""
+    """Detect active modalities, route appropriately, and return predictions."""
     notes: List[str] = []
     temp_paths: List[Path] = []
     transform = VideoClipTransform(image_size=(224, 224))
@@ -137,12 +157,12 @@ def run_multimodal_inference(
 
     try:
         video_tensor: Optional[torch.Tensor] = None
-        video_features: Optional[torch.Tensor] = None
         audio_mel: Optional[torch.Tensor] = None
         text_features: Optional[torch.Tensor] = None
         preview_frames: List[np.ndarray] = []
+        is_static_image = False
 
-        # 1. Visual modality: prefer video upload if present, else images
+        # 1. Visual detection: Video sequence vs Image(s)
         video_tmp_path: Optional[Path] = None
         if video_bytes is not None:
             with tempfile.NamedTemporaryFile(suffix=video_suffix, delete=False) as tf:
@@ -154,20 +174,22 @@ def run_multimodal_inference(
             if not frames:
                 raise ValueError("Could not decode frames from the uploaded video file.")
             preview_frames = frames
-            video_tensor = transform(frames).unsqueeze(0).to(device)
+            video_tensor = transform(frames).unsqueeze(0).to(device)  # [1, 16, 3, 224, 224]
         elif image_bytes_list:
-            frames = _prepare_frames_from_images(image_bytes_list, num_frames=16)
-            if not frames:
+            decoded_imgs = _decode_uploaded_images(image_bytes_list)
+            if not decoded_imgs:
                 raise ValueError("Could not decode the uploaded image(s).")
-            preview_frames = frames
-            video_tensor = transform(frames).unsqueeze(0).to(device)
-        else:
-            video_features = torch.zeros((1, 16, 512), dtype=torch.float32, device=device)
-            notes.append(
-                "No image or video provided: using neutral zero visual features (baseline model expects a visual stream)."
-            )
+            preview_frames = decoded_imgs
+            if len(decoded_imgs) == 1:
+                is_static_image = True
+                # Static single image -> [1, 1, 3, 224, 224]; bypasses BiLSTM & transitions
+                video_tensor = transform(decoded_imgs).unsqueeze(0).to(device)
+            else:
+                indices = np.linspace(0, len(decoded_imgs) - 1, 16, dtype=int)
+                seq_frames = [decoded_imgs[int(i)] for i in indices]
+                video_tensor = transform(seq_frames).unsqueeze(0).to(device)
 
-        # 2. Audio modality: explicit audio upload, or auto-extract track from video
+        # 2. Audio detection: explicit audio upload, or auto-extract track from video
         if audio_bytes is not None:
             with tempfile.NamedTemporaryFile(suffix=audio_suffix, delete=False) as tf:
                 tf.write(audio_bytes)
@@ -190,9 +212,9 @@ def run_multimodal_inference(
                 audio_mel = audio_extractor.process_file(str(wav_path)).unsqueeze(0).to(device)
                 notes.append("Automatically extracted 16 kHz audio track from uploaded video.")
             else:
-                notes.append("Uploaded video has no audio track (or ffmpeg unavailable); running visual-only.")
+                notes.append("Uploaded video has no audio track; routing visual-only.")
 
-        # 3. Optional Text modality
+        # 3. Optional Text detection
         cleaned_text = (text_input or "").strip()
         if cleaned_text:
             if model.text_encoder is not None:
@@ -208,23 +230,48 @@ def run_multimodal_inference(
                     notes.append(f"Text encoding skipped ({exc}).")
             else:
                 notes.append(
-                    "Text note recorded, but `transformers` is not installed and the EmoReact baseline `.pkl` "
-                    "was trained on video+audio (no transcripts in EmoReact)."
+                    "Text entered, but `transformers` is not installed and EmoReact has 0 transcripts; "
+                    "using remaining active modalities."
                 )
 
-        # 4. Run full Stages 2-9 forward pass
+        if video_tensor is None and audio_mel is None and text_features is None:
+            raise ValueError("No usable modality tensor could be prepared from the provided inputs.")
+
+        # 4. Modality-Aware Forward Pass
         out = model(
             video=video_tensor,
             audio=audio_mel,
-            video_features=video_features,
             text_features=text_features,
+            is_static_image=is_static_image,
         )
 
-        # Calibrated per-emotion probabilities via Stage 6 validation calibrator
-        cal_probs_seq = calibrator(out.emotion_logits)[0].cpu().numpy()  # [T=16, 8]
-        mean_emo_probs = cal_probs_seq.mean(axis=0).tolist()
-        mean_emo_conf = out.emotion_confidence[0].mean(dim=0).cpu().numpy().tolist()
-        mean_emo_unc = out.emotion_uncertainty[0].mean(dim=0).cpu().numpy().tolist()
+        # Select modality-specific calibrator for the active route (fallback cleanly for older .pkl)
+        active_calibrator, calibrator_source = select_branch_calibrator(
+            branch_calibrators,
+            out.active_route,
+            fallback=calibrator,
+        )
+
+        # Compute calibrated emotion probabilities, confidence, and uncertainty from ONE tensor
+        cal_probs_tensor, cal_conf_tensor, cal_unc_tensor = compute_calibrated_emotion_stats(
+            out.emotion_logits,
+            active_calibrator,
+            method="margin",
+        )
+        cal_probs_0 = cal_probs_tensor[0]
+        cal_conf_0 = cal_conf_tensor[0]
+        cal_unc_0 = cal_unc_tensor[0]
+
+        if cal_probs_0.ndim == 2:
+            cal_probs_seq = cal_probs_0.cpu().numpy()  # [T, 8]
+            mean_emo_probs = cal_probs_seq.mean(axis=0).tolist()
+            mean_emo_conf = cal_conf_0.mean(dim=0).cpu().numpy().tolist()
+            mean_emo_unc = cal_unc_0.mean(dim=0).cpu().numpy().tolist()
+        else:
+            cal_probs_seq = cal_probs_0.unsqueeze(0).cpu().numpy()  # [1, 8]
+            mean_emo_probs = cal_probs_0.cpu().numpy().tolist()
+            mean_emo_conf = cal_conf_0.cpu().numpy().tolist()
+            mean_emo_unc = cal_unc_0.cpu().numpy().tolist()
 
         emotions = [
             {
@@ -240,17 +287,35 @@ def run_multimodal_inference(
         emotions.sort(key=lambda item: item["probability"], reverse=True)
 
         sent_label = out.sentiment[0] if isinstance(out.sentiment, list) else out.sentiment
-        sent_conf = float(
+        sent_margin = float(
             out.sentiment_confidence[0].item()
             if isinstance(out.sentiment_confidence, torch.Tensor)
             else out.sentiment_confidence
         )
         sent_probs = out.sentiment_probabilities[0].cpu().numpy().tolist()
 
+        unimodal_rows: List[Dict[str, Any]] = []
+        if out.unimodal_outputs:
+            for mod_name, u_out in out.unimodal_outputs.items():
+                u_lbl = u_out.sentiment[0] if isinstance(u_out.sentiment, list) else u_out.sentiment
+                unimodal_rows.append(
+                    {
+                        "Branch": mod_name.capitalize(),
+                        "Predicted Sentiment": u_lbl,
+                        "Probability Margin": round(float(u_out.sentiment_confidence[0].item()), 4),
+                        "Polarity [-1, +1]": round(float(u_out.sentiment_score[0].item()), 4),
+                        "Valence [1, 7]": round(float(u_out.valence[0].item()), 2),
+                    }
+                )
+
         return {
+            "active_route": out.active_route,
+            "calibrator_source": calibrator_source,
+            "temporal_bypassed": bool((out.metadata or {}).get("temporal_bypassed", False)),
             "sentiment": sent_label,
             "sentiment_class": int(out.sentiment_class[0].item()),
-            "sentiment_confidence": round(sent_conf, 4),
+            "sentiment_confidence": round(sent_margin, 4),
+            "sentiment_probability_margin": round(sent_margin, 4),
             "sentiment_score": round(float(out.sentiment_score[0].item()), 4),
             "sentiment_probabilities": {
                 name: round(float(p), 4) for name, p in zip(DEFAULT_SENTIMENT_NAMES, sent_probs)
@@ -258,12 +323,25 @@ def run_multimodal_inference(
             "valence": round(float(out.valence[0].mean().item()), 4),
             "valence_confidence": round(float(out.valence_confidence[0].mean().item()), 4),
             "emotions": emotions,
-            "emotion_sequence": cal_probs_seq,  # [16, 8]
-            "gate_saliency": out.temporal_saliency[0].squeeze(-1).cpu().numpy(),  # [16]
-            "transition_attention": out.transition_attention_weights[0].squeeze(-1).cpu().numpy(),  # [16]
-            "sentiment_attention": out.sentiment_attention_weights[0].squeeze(-1).cpu().numpy(),  # [16]
+            "unimodal_rows": unimodal_rows,
+            "emotion_sequence": cal_probs_seq,
+            "gate_saliency": (
+                out.temporal_saliency[0].squeeze(-1).cpu().numpy()
+                if out.temporal_saliency is not None
+                else None
+            ),
+            "transition_attention": (
+                out.transition_attention_weights[0].squeeze(-1).cpu().numpy()
+                if out.transition_attention_weights is not None
+                else None
+            ),
+            "sentiment_attention": (
+                out.sentiment_attention_weights[0].squeeze(-1).cpu().numpy()
+                if out.sentiment_attention_weights is not None
+                else None
+            ),
             "modalities_used": {
-                "video_or_image": video_bytes is not None or bool(image_bytes_list),
+                "video_or_image": video_tensor is not None,
                 "audio": audio_mel is not None,
                 "text": text_features is not None,
             },

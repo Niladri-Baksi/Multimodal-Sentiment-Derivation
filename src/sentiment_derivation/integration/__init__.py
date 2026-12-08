@@ -14,9 +14,15 @@ from sentiment_derivation.integration.model import (
 from sentiment_derivation.integration.pipeline import (
     MultimodalSentimentPipeline,
 )
+from sentiment_derivation.integration.unimodal_heads import (
+    UnimodalPredictionHead,
+    UnimodalPredictionOutput,
+)
 
 __all__ = [
     "MultimodalModelOutput",
     "MultimodalSentimentModel",
     "MultimodalSentimentPipeline",
+    "UnimodalPredictionHead",
+    "UnimodalPredictionOutput",
 ]
