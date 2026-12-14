@@ -1,0 +1,47 @@
+# Training & Class Imbalance Configuration
+# Reference: AGENTS.md Section 8, 9, 13 & Phase 10 Training Loop
+
+training:
+  seed: 42
+  epochs: 30
+  batch_size: 16
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  early_stopping_patience: 7
+  gradient_clip_norm: 1.0
+
+class_imbalance:
+  # Primary loss strategy for multi-label EmoReact emotions:
+  # Options: "bce", "weighted_bce", "focal", "asymmetric"
+  loss_type: "weighted_bce"
+
+  # Weight smoothing computed strictly from the Train split (never Val/Test):
+  # Options: "none", "raw", "sqrt", "log", "effective_num"
+  weight_smoothing: "sqrt"
+  min_pos_weight: 1.0
+  max_pos_weight: 8.0
+  effective_num_beta: 0.99
+
+  # Multi-label Focal Loss parameters (used when loss_type: "focal")
+  focal_gamma: 2.0
+  focal_alpha: 0.25
+
+  # Asymmetric Loss (ASL) parameters (used when loss_type: "asymmetric")
+  asymmetric_gamma_neg: 4.0
+  asymmetric_gamma_pos: 0.0
+  asymmetric_clip: 0.05
+
+  # Optional mild Train-only WeightedRandomSampler (kept off by default;
+  # avoids memorizing tiny minority classes like Fear=17 without augmentation)
+  weighted_sampling:
+    enabled: false
+    power: 0.5
+    max_sample_weight: 3.0
+
+  # Per-emotion threshold tuning strictly on Validation split predictions
+  threshold_tuning:
+    enabled: true
+    metric: "f1"
+    search_min: 0.15
+    search_max: 0.85
+    num_steps: 71
